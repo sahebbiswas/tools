@@ -30,6 +30,7 @@ import hashlib
 import os
 import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -39,6 +40,22 @@ _COPY_MARKER = re.compile(r"^(?P<base>.+?)(?: \(\d+\)|_\d+)$")
 GREEN = "\033[32m"
 RED = "\033[31m"
 RESET = "\033[0m"
+
+_CONTROL_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _display(text: object) -> str:
+    """Escape control characters so untrusted names cannot spoof output."""
+    out = []
+    for char in str(text):
+        code = ord(char)
+        if char in _CONTROL_ESCAPES:
+            out.append(_CONTROL_ESCAPES[char])
+        elif code < 0x20 or 0x7f <= code <= 0x9f:
+            out.append("\\x{:02x}".format(code))
+        else:
+            out.append(char)
+    return "".join(out)
 
 
 def hash_file(path: Path) -> str:
@@ -67,7 +84,7 @@ def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
 
     def on_walk_error(error: OSError) -> None:
         warnings.append("warning: cannot scan {}: {}".format(
-            error.filename or root, error.strerror or error))
+            _display(error.filename or root), error.strerror or error))
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
         # Deterministic order; never descend into symlinked directories.
@@ -83,7 +100,7 @@ def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
                 digest = hash_file(path)
             except OSError as error:
                 warnings.append("warning: cannot read {}: {}".format(
-                    path, error.strerror or error))
+                    _display(path), error.strerror or error))
                 continue
             groups.setdefault(digest, []).append(path)
 
@@ -181,7 +198,7 @@ def _render_tree(root: Path, paths: Sequence[Path], candidates: Set[Path],
             node = node.setdefault(part, {})  # type: ignore[assignment]
         node[parts[-1]] = path
 
-    lines = [str(root)]
+    lines = [_display(root)]
 
     def walk(node: Dict[str, object], prefix: str) -> None:
         entries = sorted(node.items(), key=lambda item: item[0])
@@ -190,15 +207,15 @@ def _render_tree(root: Path, paths: Sequence[Path], candidates: Set[Path],
             branch = "`-- " if last else "|-- "
             extension = "    " if last else "|   "
             if isinstance(child, dict):
-                lines.append("{}{}{}/".format(prefix, branch, name))
+                lines.append("{}{}{}/".format(prefix, branch, _display(name)))
                 walk(child, prefix + extension)
             else:
                 if child in candidates:
                     label = "remove" if trim else "would remove"
-                    text = "{} [{}]".format(name, label)
+                    text = "{} [{}]".format(_display(name), label)
                     text = _colour(text, RED, use_colour)
                 else:
-                    text = _colour("{} [keep]".format(name), GREEN,
+                    text = _colour("{} [keep]".format(_display(name)), GREEN,
                                    use_colour)
                 lines.append("{}{}{}".format(prefix, branch, text))
 
@@ -242,7 +259,7 @@ def render_report(root: Path, groups: Dict[str, List[Path]], expanded: bool,
         lines.append("")
 
     if not ordered:
-        lines.append("No duplicate files found under {}.".format(root))
+        lines.append("No duplicate files found under {}.".format(_display(root)))
     else:
         lines.append(
             "{} duplicate group(s), {} file(s), {} {} for removal.".format(
@@ -283,17 +300,55 @@ def trim_groups(groups: Dict[str, List[Path]], expanded: bool) -> Tuple[int, Lis
                     digest[:12], len(candidates)))
             continue
         for path in sorted(candidates, key=str):
+            # Quarantine first: atomically rename the candidate aside, then
+            # validate and delete the quarantined file.  A replacement
+            # created at the original path during validation is a different
+            # file and is never touched; a changed candidate is restored.
+            quarantine = path.with_name(
+                ".dedup-quarantine-{}".format(uuid.uuid4().hex))
             try:
-                if path.is_symlink() or hash_file(path) != digest:
+                if path.is_symlink():
                     warnings.append(
                         "warning: {} changed since the scan; not "
-                        "removed".format(path))
+                        "removed".format(_display(path)))
                     continue
-                path.unlink()
-                removed += 1
+                os.rename(path, quarantine)
             except OSError as error:
                 warnings.append("warning: cannot remove {}: {}".format(
-                    path, error.strerror or error))
+                    _display(path), error.strerror or error))
+                continue
+            try:
+                valid = (not quarantine.is_symlink()
+                         and quarantine.is_file()
+                         and hash_file(quarantine) == digest)
+            except OSError:
+                valid = False
+            if valid:
+                try:
+                    quarantine.unlink()
+                    removed += 1
+                except OSError as error:
+                    warnings.append("warning: cannot remove {}: {}".format(
+                        _display(path), error.strerror or error))
+                continue
+            # Changed since the scan: put it back without overwriting
+            # anything created at the original path in the meantime.
+            try:
+                if quarantine.is_symlink():
+                    if os.path.lexists(path):
+                        raise OSError("original path recreated")
+                    os.rename(quarantine, path)
+                else:
+                    os.link(quarantine, path)
+                    quarantine.unlink()
+                warnings.append(
+                    "warning: {} changed since the scan; not "
+                    "removed".format(_display(path)))
+            except OSError:
+                warnings.append(
+                    "warning: {} changed since the scan and could not be "
+                    "restored; left at {}".format(_display(path),
+                                                  _display(quarantine)))
     return removed, warnings
 
 
@@ -337,8 +392,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     root = Path(args.root).absolute()
+    if root.is_symlink():
+        print("error: {} is a symlink; pass its target directory "
+              "directly".format(_display(args.root)), file=sys.stderr)
+        return 2
     if not root.is_dir():
-        print("error: {} is not a directory".format(args.root),
+        print("error: {} is not a directory".format(_display(args.root)),
               file=sys.stderr)
         return 2
 

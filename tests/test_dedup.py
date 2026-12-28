@@ -274,3 +274,69 @@ def test_help_documents_patterns_and_rules():
     assert "my_file_1.pdf" in result.stdout
     assert "--trim" in result.stdout
     assert ".bak" in result.stdout
+
+
+# --- review regressions -----------------------------------------------------
+
+def test_trim_replacement_created_during_validation_survives(
+        tmp_path, monkeypatch):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    real_hash = dedup.hash_file
+    replaced = []
+
+    def hash_then_replace(path):
+        digest = real_hash(path)
+        if path != original and not replaced:
+            # Another process recreates the candidate path while the
+            # candidate is being validated.
+            replaced.append(True)
+            candidate.write_bytes(b"replacement")
+        return digest
+
+    monkeypatch.setattr(dedup, "hash_file", hash_then_replace)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 1
+    assert trim_warnings == []
+    assert candidate.read_bytes() == b"replacement"
+    assert original.exists()
+
+
+def test_trim_changed_candidate_restored_without_quarantine_left(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    candidate.write_bytes(b"changed after scan")
+    removed, _ = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.read_bytes() == b"changed after scan"
+    assert not list(tmp_path.glob(".dedup-quarantine-*"))
+
+
+def test_symlink_root_is_rejected(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    write(real, "my_file.pdf")
+    candidate = write(real, "my_file (1).pdf")
+    link = tmp_path / "link"
+    try:
+        os.symlink(real, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    result = run(link, "--trim")
+    assert result.returncode == 2
+    assert "symlink" in result.stderr
+    assert candidate.exists()
+
+
+def test_control_characters_in_filenames_are_escaped(tmp_path):
+    write(tmp_path, "evil\x1b[31m.txt")
+    write(tmp_path, "evil\x1b[31m (1).txt")
+    write(tmp_path, "line\nbreak.txt")
+    write(tmp_path, "line\nbreak (1).txt")
+    result = run(tmp_path)
+    assert result.returncode == 0
+    assert "\x1b" not in result.stdout
+    assert "\\x1b[31m" in result.stdout
+    assert "line\\nbreak" in result.stdout
