@@ -1,3 +1,5 @@
+import io
+import json
 import os
 import subprocess
 import sys
@@ -27,8 +29,9 @@ def run(root, *args):
 
 def existing(root):
     return sorted(
-        str(path.relative_to(root))
-        for path in root.rglob("*") if path.is_file())
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and path.name != dedup.CACHE_FILENAME)
 
 
 # --- name recognition -------------------------------------------------------
@@ -78,6 +81,7 @@ def test_scan_does_not_follow_directory_symlinks(tmp_path):
     write(outside, "secret.txt")
     root = tmp_path / "root"
     write(root, "kept.txt")
+    write(root, "kept_copy.txt")
     try:
         os.symlink(outside, root / "link", target_is_directory=True)
         os.symlink(outside / "secret.txt", root / "file-link.txt")
@@ -86,7 +90,7 @@ def test_scan_does_not_follow_directory_symlinks(tmp_path):
     groups, warnings = dedup.scan(root)
     assert warnings == []
     scanned = [path for paths in groups.values() for path in paths]
-    assert scanned == [root / "kept.txt"]
+    assert scanned == [root / "kept.txt", root / "kept_copy.txt"]
 
 
 def test_unreadable_file_warns_and_scan_continues(tmp_path, monkeypatch):
@@ -105,6 +109,207 @@ def test_unreadable_file_warns_and_scan_continues(tmp_path, monkeypatch):
     assert "bad.txt" in warnings[0]
     scanned = [path.name for paths in groups.values() for path in paths]
     assert scanned == ["good.txt"]
+
+
+def test_scan_reports_progress_counts(tmp_path):
+    write(tmp_path, "a.txt", b"dup")
+    write(tmp_path, "b.txt", b"dup")
+    write(tmp_path, "c.txt", b"unique")
+    write(tmp_path, "d.txt", b"dup")
+    events = []
+    dedup.scan(
+        tmp_path,
+        progress=lambda s, d, p: events.append((s, d, p.name)))
+    # Discovery pass visits all 4 files; hashing pass skips unique-sized c.txt.
+    assert events == [
+        (1, 0, "a.txt"),
+        (2, 0, "b.txt"),
+        (3, 0, "c.txt"),
+        (4, 0, "d.txt"),
+        (1, 0, "a.txt"),
+        (2, 0, "b.txt"),
+        (3, 2, "d.txt"),
+    ]
+
+
+def test_scan_skips_hashing_unique_sized_files(tmp_path, monkeypatch):
+    write(tmp_path, "small.txt", b"1")
+    write(tmp_path, "medium.txt", b"12345")
+    write(tmp_path, "dup1.txt", b"same")
+    write(tmp_path, "dup2.txt", b"same")
+    hashed = []
+    real_hash = dedup.hash_file
+
+    def tracking_hash(path):
+        hashed.append(path.name)
+        return real_hash(path)
+
+    monkeypatch.setattr(dedup, "hash_file", tracking_hash)
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    assert sorted(hashed) == ["dup1.txt", "dup2.txt"]
+    assert len(groups) == 1
+
+
+def test_scan_uses_prefix_hash_for_large_same_size_files(
+        tmp_path, monkeypatch):
+    size = dedup.PARTIAL_HASH_SIZE + 1024
+    write(tmp_path, "diff_head_a.bin", b"A" * size)
+    write(tmp_path, "diff_head_b.bin", b"B" * size)
+    tail_a = b"C" * dedup.PARTIAL_HASH_SIZE + b"1" * 1024
+    tail_b = b"C" * dedup.PARTIAL_HASH_SIZE + b"2" * 1024
+    write(tmp_path, "same_head_a.bin", tail_a)
+    write(tmp_path, "same_head_b.bin", tail_b)
+    hashed = []
+    real_hash = dedup.hash_file
+
+    def tracking_hash(path):
+        hashed.append(path.name)
+        return real_hash(path)
+
+    monkeypatch.setattr(dedup, "hash_file", tracking_hash)
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    # diff_head files are eliminated by prefix hash without a full read.
+    assert sorted(hashed) == ["same_head_a.bin", "same_head_b.bin"]
+    assert all(len(paths) == 1 for paths in groups.values())
+
+
+# --- cache ------------------------------------------------------------------
+
+def test_cache_reuses_saved_hash_when_unchanged(tmp_path, monkeypatch):
+    write(tmp_path, "a.txt", b"same")
+    write(tmp_path, "b.txt", b"same")
+    cache = {}
+    groups, warnings = dedup.scan(tmp_path, cache=cache)
+    assert warnings == []
+    assert len(groups) == 1
+    assert "a.txt" in cache and "b.txt" in cache
+    assert "sha256" in cache["a.txt"]
+
+    def fail_hash(path):
+        raise AssertionError("hash_file should not be called for cached file")
+
+    monkeypatch.setattr(dedup, "hash_file", fail_hash)
+    groups2, warnings2 = dedup.scan(tmp_path, cache=cache)
+    assert warnings2 == []
+    assert len(groups2) == 1
+
+
+def test_cache_invalidates_when_file_changes(tmp_path, monkeypatch):
+    file_a = write(tmp_path, "a.txt", b"same")
+    write(tmp_path, "b.txt", b"same")
+    cache = {}
+    dedup.scan(tmp_path, cache=cache)
+
+    # Change content and bump mtime so the cached entry must be invalidated.
+    file_a.write_bytes(b"diff")
+    info = file_a.stat()
+    os.utime(file_a, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+
+    hashed = []
+    real_hash = dedup.hash_file
+
+    def tracking_hash(path):
+        hashed.append(path.name)
+        return real_hash(path)
+
+    monkeypatch.setattr(dedup, "hash_file", tracking_hash)
+    groups, warnings = dedup.scan(tmp_path, cache=cache)
+    assert warnings == []
+    assert hashed == ["a.txt"]
+    assert all(len(paths) == 1 for paths in groups.values())
+
+
+def test_cache_reuses_prefix_hash_for_large_files(tmp_path, monkeypatch):
+    size = dedup.PARTIAL_HASH_SIZE + 1024
+    write(tmp_path, "a.bin", b"A" * size)
+    write(tmp_path, "b.bin", b"B" * size)
+    cache = {}
+    dedup.scan(tmp_path, cache=cache)
+    assert "prefix_sha256" in cache["a.bin"]
+    assert "prefix_sha256" in cache["b.bin"]
+
+    def fail_prefix(path):
+        raise AssertionError("_hash_prefix should not be called on cache hit")
+
+    monkeypatch.setattr(dedup, "_hash_prefix", fail_prefix)
+    groups, warnings = dedup.scan(tmp_path, cache=cache)
+    assert warnings == []
+    assert groups == {}
+
+
+def test_trim_removes_deleted_entries_from_cache(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    cache_path = tmp_path / dedup.CACHE_FILENAME
+    assert cache_path.is_file()
+    data = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert data["version"] == dedup.CACHE_VERSION
+    assert "my_file.pdf" in data["files"]
+    assert "my_file (1).pdf" not in data["files"]
+
+
+def test_invalid_cache_warns_and_rescans(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    (tmp_path / dedup.CACHE_FILENAME).write_text("{not json", encoding="utf-8")
+    result = run(tmp_path)
+    assert result.returncode == 1
+    assert "ignoring invalid cache" in result.stderr
+    assert "my_file (1).pdf [would remove]" in result.stdout
+
+
+def test_cache_summary_reports_reused_hashes(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    first = run(tmp_path)
+    assert first.returncode == 0
+    assert "Cache: reused" not in first.stdout
+
+    second = run(tmp_path)
+    assert second.returncode == 0
+    assert "Cache: reused 2 full hash(es)." in second.stdout
+
+
+def test_rescan_removes_cache_and_rehashes(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    first = run(tmp_path)
+    assert first.returncode == 0
+    cache_path = tmp_path / dedup.CACHE_FILENAME
+    assert cache_path.is_file()
+
+    # Replace with a corrupt cache to prove --rescan removes it without
+    # attempting to load it.
+    cache_path.write_text("{stale", encoding="utf-8")
+    rescanned = run(tmp_path, "--rescan")
+    assert rescanned.returncode == 0
+    assert rescanned.stderr == ""
+    assert "Cache: reused" not in rescanned.stdout
+    data = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert data["version"] == dedup.CACHE_VERSION
+    assert "my_file.pdf" in data["files"]
+
+
+def test_progress_line_updates_truncates_and_clears(monkeypatch):
+    stream = io.StringIO()
+    monkeypatch.setattr(
+        dedup.shutil, "get_terminal_size",
+        lambda fallback: os.terminal_size((50, 20)))
+    progress = dedup._Progress(stream)
+    long_path = Path(
+        "very/long/directory/structure/that/exceeds/width/file.txt")
+    progress.update(1, 0, long_path, force=True)
+    output = stream.getvalue()
+    assert output.startswith("\rScanning: 1 file(s), 0 dup(s) | ...")
+    assert len(output) - 1 <= 49
+    progress.update(2, 1, Path("a\nb.txt"), force=True)
+    assert "a\\nb.txt" in stream.getvalue()
+    progress.clear()
+    assert stream.getvalue().endswith("\r")
 
 
 # --- default policy ---------------------------------------------------------
@@ -332,6 +537,16 @@ def test_symlink_root_is_rejected(tmp_path):
     assert candidate.exists()
 
 
+def test_display_escapes_control_characters():
+    assert dedup._display("evil\x1b[31m.txt") == "evil\\x1b[31m.txt"
+    assert dedup._display("line\nbreak.txt") == "line\\nbreak.txt"
+    assert dedup._display("tab\there.txt") == "tab\\there.txt"
+    assert dedup._display("cr\rhere.txt") == "cr\\rhere.txt"
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows forbids control characters in filenames")
 def test_control_characters_in_filenames_are_escaped(tmp_path):
     write(tmp_path, "evil\x1b[31m.txt")
     write(tmp_path, "evil\x1b[31m (1).txt")
@@ -352,7 +567,8 @@ def test_trim_changed_candidate_restored_without_hard_links(
     candidate = write(tmp_path, "my_file (1).pdf")
     groups, _ = dedup.scan(tmp_path)
     candidate.write_bytes(b"changed after scan")
-    candidate.chmod(0o640)
+    if os.name != "nt":
+        candidate.chmod(0o640)
 
     def no_hard_links(*args, **kwargs):
         raise PermissionError(1, "hard links unsupported")
@@ -361,7 +577,8 @@ def test_trim_changed_candidate_restored_without_hard_links(
     removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
     assert removed == 0
     assert candidate.read_bytes() == b"changed after scan"
-    assert candidate.stat().st_mode & 0o777 == 0o640
+    if os.name != "nt":
+        assert candidate.stat().st_mode & 0o777 == 0o640
     assert not list(tmp_path.glob(".dedup-quarantine-*"))
     assert any("changed since the scan; not removed" in w
                for w in trim_warnings)
@@ -412,6 +629,7 @@ def test_reparse_point_detection():
 
 def test_scan_does_not_descend_into_directory_links(tmp_path, monkeypatch):
     write(tmp_path, "kept.txt")
+    write(tmp_path, "kept_copy.txt")
     write(tmp_path, "junction/secret.txt")
     monkeypatch.setattr(
         dedup, "_is_directory_link",
@@ -419,7 +637,7 @@ def test_scan_does_not_descend_into_directory_links(tmp_path, monkeypatch):
     groups, warnings = dedup.scan(tmp_path)
     assert warnings == []
     scanned = [path for paths in groups.values() for path in paths]
-    assert scanned == [tmp_path / "kept.txt"]
+    assert scanned == [tmp_path / "kept.txt", tmp_path / "kept_copy.txt"]
 
 
 def test_junction_root_is_rejected(tmp_path, monkeypatch, capsys):
@@ -493,6 +711,9 @@ def test_trim_quarantine_unlink_failure_reports_quarantine_path(
                for w in trim_warnings)
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows uses atomic os.rename instead of _restore_by_copy")
 def test_trim_restore_placeholder_swap_never_overwrites(
         tmp_path, monkeypatch):
     write(tmp_path, "my_file.pdf")

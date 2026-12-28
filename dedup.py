@@ -27,14 +27,21 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
+import shutil
+import stat
 import sys
+import time
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, TextIO, Tuple
 
 CHUNK_SIZE = 1024 * 1024
+PARTIAL_HASH_SIZE = 64 * 1024
+CACHE_FILENAME = ".dedup-cache.json"
+CACHE_VERSION = 1
 _COPY_MARKER = re.compile(r"^(?P<base>.+?)(?: \(\d+\)|_\d+)$")
 
 GREEN = "\033[32m"
@@ -95,8 +102,144 @@ def hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
-    """Hash every regular file under *root*.
+def _hash_prefix(path: Path) -> str:
+    """Return the SHA-256 hex digest of the first PARTIAL_HASH_SIZE bytes."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        digest.update(handle.read(PARTIAL_HASH_SIZE))
+    return digest.hexdigest()
+
+
+class _Progress:
+    """Single-line live progress indicator written to a TTY stream."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+        self._last_len = 0
+        self._last_update = 0.0
+
+    def update(self, scanned: int, duplicates: int, path: Path,
+               force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_update < 0.05:
+            return
+        self._last_update = now
+        width = shutil.get_terminal_size((80, 20)).columns
+        max_len = max(width - 1, 20)
+        prefix = "Scanning: {} file(s), {} dup(s) | ".format(
+            scanned, duplicates)
+        name = _display(path)
+        available = max_len - len(prefix)
+        if available <= 3:
+            line = prefix[:max_len]
+        elif len(name) > available:
+            line = prefix + "..." + name[-(available - 3):]
+        else:
+            line = prefix + name
+        pad = max(self._last_len - len(line), 0)
+        self._stream.write("\r{}{}".format(line, " " * pad))
+        self._stream.flush()
+        self._last_len = len(line)
+
+    def clear(self) -> None:
+        if self._last_len:
+            self._stream.write("\r{}\r".format(" " * self._last_len))
+            self._stream.flush()
+            self._last_len = 0
+
+
+def _cache_matches(entry: Dict[str, object], info: os.stat_result) -> bool:
+    """True when a cached entry matches the file's size and timestamps."""
+    return (
+        entry.get("size") == info.st_size
+        and entry.get("mtime_ns") == info.st_mtime_ns
+        and entry.get("ctime_ns") == info.st_ctime_ns
+    )
+
+
+def _load_cache(
+    cache_path: Path,
+) -> Tuple[Dict[str, Dict[str, object]], List[str]]:
+    """Load the JSON scan cache from *cache_path*.
+
+    Returns ``(entries, warnings)``.  A missing cache returns an empty dict
+    with no warning; a corrupt, incompatible, or symlinked cache warns and
+    falls back to an empty dict so scanning still proceeds.
+    """
+    if cache_path.is_symlink():
+        return {}, [
+            "warning: ignoring symlinked cache {}".format(
+                _display(cache_path))
+        ]
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, []
+    except OSError as error:
+        return {}, [
+            "warning: cannot read cache {}: {}".format(
+                _display(cache_path), error.strerror or error)
+        ]
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        return {}, [
+            "warning: ignoring invalid cache {}: {}".format(
+                _display(cache_path), error)
+        ]
+    if (not isinstance(data, dict)
+            or data.get("version") != CACHE_VERSION
+            or not isinstance(data.get("files"), dict)):
+        return {}, [
+            "warning: ignoring incompatible cache {}".format(
+                _display(cache_path))
+        ]
+    entries: Dict[str, Dict[str, object]] = {}
+    for key, value in data["files"].items():
+        if isinstance(key, str) and isinstance(value, dict):
+            entries[key] = value
+    return entries, []
+
+
+def _save_cache(
+    cache_path: Path,
+    entries: Dict[str, Dict[str, object]],
+) -> Optional[str]:
+    """Atomically write *entries* to *cache_path*; return warning or None."""
+    if cache_path.is_symlink():
+        return "warning: refusing to overwrite symlinked cache {}".format(
+            _display(cache_path))
+    temp_path = cache_path.with_name(
+        ".dedup-cache-{}.tmp".format(uuid.uuid4().hex))
+    payload = {"version": CACHE_VERSION, "files": entries}
+    try:
+        with temp_path.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+        os.replace(temp_path, cache_path)
+    except OSError as error:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        return "warning: cannot write cache {}: {}".format(
+            _display(cache_path), error.strerror or error)
+    return None
+
+
+def scan(
+    root: Path,
+    progress: Optional[Callable[[int, int, Path], None]] = None,
+    cache: Optional[Dict[str, Dict[str, object]]] = None,
+    stats: Optional[Dict[str, int]] = None,
+) -> Tuple[Dict[str, List[Path]], List[str]]:
+    """Find byte-for-byte duplicate regular files under *root*.
+
+    Groups files by size first so unique-sized files are never read or hashed.
+    For same-size files larger than ``PARTIAL_HASH_SIZE``, a prefix digest is
+    compared before reading the full file for SHA-256.  When *cache* is
+    provided, saved hashes are reused for files whose size, modification time,
+    and creation/change time are unchanged, and *cache* is updated in place
+    with the current tree's entries.
 
     Returns ``(groups, warnings)`` where *groups* maps a digest to the sorted
     full paths sharing it.  Directory symlinks and Windows junctions are
@@ -104,9 +247,17 @@ def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
     the requested tree.
     Unreadable files produce a warning and are left out of the mapping rather
     than being silently treated as unique.
+    If *progress* is given, it is called with
+    ``(files_processed, duplicate_files_found, current_path)`` as files are
+    discovered and hashed.
     """
+    by_size: Dict[int, List[Path]] = {}
     groups: Dict[str, List[Path]] = {}
     warnings: List[str] = []
+    new_cache: Dict[str, Dict[str, object]] = {}
+    path_keys: Dict[Path, str] = {}
+    discovered = 0
+    cache_path = root / CACHE_FILENAME
 
     def on_walk_error(error: OSError) -> None:
         warnings.append("warning: cannot scan {}: {}".format(
@@ -121,15 +272,103 @@ def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
         )
         for name in sorted(filenames):
             path = Path(dirpath, name)
-            if path.is_symlink() or not path.is_file():
+            if path == cache_path:
                 continue
             try:
-                digest = hash_file(path)
+                info = os.lstat(path)
             except OSError as error:
-                warnings.append("warning: cannot read {}: {}".format(
+                warnings.append("warning: cannot stat {}: {}".format(
                     _display(path), error.strerror or error))
                 continue
-            groups.setdefault(digest, []).append(path)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            discovered += 1
+            by_size.setdefault(info.st_size, []).append(path)
+            if cache is not None:
+                rel_key = path.relative_to(root).as_posix()
+                path_keys[path] = rel_key
+                existing_entry = cache.get(rel_key)
+                if (existing_entry is not None
+                        and _cache_matches(existing_entry, info)):
+                    new_cache[rel_key] = dict(existing_entry)
+                else:
+                    new_cache[rel_key] = {
+                        "size": info.st_size,
+                        "mtime_ns": info.st_mtime_ns,
+                        "ctime_ns": info.st_ctime_ns,
+                    }
+            if progress is not None:
+                progress(discovered, 0, path)
+
+    hashed = 0
+    duplicate_files = 0
+    cache_hits = 0
+    prefix_cache_hits = 0
+    for size, paths in sorted(by_size.items()):
+        if len(paths) < 2:
+            continue
+        if size > PARTIAL_HASH_SIZE:
+            by_prefix: Dict[str, List[Path]] = {}
+            for path in paths:
+                if progress is not None:
+                    progress(hashed, duplicate_files, path)
+                entry = (new_cache.get(path_keys[path])
+                         if cache is not None else None)
+                cached_prefix = (entry.get("prefix_sha256")
+                                 if entry is not None else None)
+                if isinstance(cached_prefix, str):
+                    prefix = cached_prefix
+                    prefix_cache_hits += 1
+                else:
+                    try:
+                        prefix = _hash_prefix(path)
+                    except OSError as error:
+                        warnings.append("warning: cannot read {}: {}".format(
+                            _display(path), error.strerror or error))
+                        continue
+                    if entry is not None:
+                        entry["prefix_sha256"] = prefix
+                by_prefix.setdefault(prefix, []).append(path)
+            candidate_groups = [
+                bucket for bucket in by_prefix.values() if len(bucket) > 1
+            ]
+        else:
+            candidate_groups = [paths]
+
+        for bucket in candidate_groups:
+            for path in bucket:
+                hashed += 1
+                if progress is not None:
+                    progress(hashed, duplicate_files, path)
+                entry = (new_cache.get(path_keys[path])
+                         if cache is not None else None)
+                cached_digest = (entry.get("sha256")
+                                 if entry is not None else None)
+                if isinstance(cached_digest, str):
+                    digest = cached_digest
+                    cache_hits += 1
+                else:
+                    try:
+                        digest = hash_file(path)
+                    except OSError as error:
+                        warnings.append("warning: cannot read {}: {}".format(
+                            _display(path), error.strerror or error))
+                        continue
+                    if entry is not None:
+                        entry["sha256"] = digest
+                group = groups.setdefault(digest, [])
+                group.append(path)
+                if len(group) == 2:
+                    duplicate_files += 2
+                elif len(group) > 2:
+                    duplicate_files += 1
+
+    if cache is not None:
+        cache.clear()
+        cache.update(new_cache)
+    if stats is not None:
+        stats["cache_hits"] = cache_hits
+        stats["prefix_cache_hits"] = prefix_cache_hits
 
     for paths in groups.values():
         paths.sort(key=str)
@@ -379,8 +618,11 @@ def _restore_by_copy(quarantine: Path, path: Path) -> None:
         raise
 
 
-def trim_groups(groups: Dict[str, List[Path]],
-                expanded: bool) -> Tuple[int, List[str]]:
+def trim_groups(
+    groups: Dict[str, List[Path]],
+    expanded: bool,
+    removed_paths: Optional[Set[Path]] = None,
+) -> Tuple[int, List[str]]:
     """Delete the selected candidates, revalidating content first.
 
     Returns ``(removed, warnings)``.  A group is skipped entirely when no
@@ -439,6 +681,8 @@ def trim_groups(groups: Dict[str, List[Path]],
                 try:
                     quarantine.unlink()
                     removed += 1
+                    if removed_paths is not None:
+                        removed_paths.add(path)
                 except OSError as error:
                     # Deletion failed after the rename aside; put the
                     # candidate back rather than stranding it under the
@@ -509,7 +753,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  py .\\dedup.py .\\target --trim       "
             "remove default candidates\n"
             "  py .\\dedup.py .\\target --trim --all "
-            "remove expanded candidates"),
+            "remove expanded candidates\n"
+            "  py .\\dedup.py .\\target --rescan     "
+            "ignore cache and rescan all files"),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("root", metavar="ROOT",
                         help="directory tree to scan recursively")
@@ -521,6 +767,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--trim", action="store_true",
         help="actually delete the selected candidates "
              "(default: dry-run preview)")
+    parser.add_argument(
+        "--rescan", action="store_true",
+        help="remove the cache file and force a full rescan")
     return parser
 
 
@@ -537,7 +786,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               file=sys.stderr)
         return 2
 
-    groups, warnings = scan(root)
+    cache_path = root / CACHE_FILENAME
+    cache_warnings: List[str] = []
+    if args.rescan:
+        cache: Dict[str, Dict[str, object]] = {}
+        if cache_path.is_symlink():
+            cache_warnings.append(
+                "warning: refusing to remove symlinked cache {}".format(
+                    _display(cache_path)))
+        else:
+            try:
+                cache_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                cache_warnings.append(
+                    "warning: cannot remove cache {}: {}".format(
+                        _display(cache_path), error.strerror or error))
+    else:
+        cache, cache_warnings = _load_cache(cache_path)
+
+    stats: Dict[str, int] = {}
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    try:
+        groups, warnings = scan(
+            root,
+            progress=progress.update if progress else None,
+            cache=cache,
+            stats=stats)
+    finally:
+        if progress is not None:
+            progress.clear()
+    warnings = cache_warnings + warnings
+    save_warning = _save_cache(cache_path, cache)
+    if save_warning is not None:
+        warnings.append(save_warning)
     for warning in warnings:
         print(warning, file=sys.stderr)
 
@@ -545,10 +828,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report, _ = render_report(root, groups, args.expanded, args.trim,
                               use_colour)
     print(report)
+    cache_hits = stats.get("cache_hits", 0)
+    prefix_hits = stats.get("prefix_cache_hits", 0)
+    if cache_hits or prefix_hits:
+        parts = []
+        if cache_hits:
+            parts.append("{} full hash(es)".format(cache_hits))
+        if prefix_hits:
+            parts.append("{} prefix hash(es)".format(prefix_hits))
+        print("Cache: reused {}.".format(", ".join(parts)))
 
     exit_code = 1 if warnings else 0
     if args.trim:
-        removed, trim_warnings = trim_groups(groups, args.expanded)
+        removed_paths: Set[Path] = set()
+        removed, trim_warnings = trim_groups(
+            groups, args.expanded, removed_paths=removed_paths)
+        if removed_paths:
+            for path in removed_paths:
+                cache.pop(path.relative_to(root).as_posix(), None)
+            save_warning = _save_cache(cache_path, cache)
+            if save_warning is not None:
+                trim_warnings.append(save_warning)
         for warning in trim_warnings:
             print(warning, file=sys.stderr)
         print("Removed {} file(s).".format(removed))

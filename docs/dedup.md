@@ -4,16 +4,33 @@ Recursively find byte-for-byte duplicate files under a directory and,
 optionally, remove redundant copies. The script is standard-library only and
 supports Python 3.9 and newer.
 
-Every regular file in the tree is hashed with SHA-256, read in chunks, and
-grouped by digest across the whole tree, so identical content is detected
-across different subdirectories as well as within one directory. Directory
+Regular files are grouped by size first so unique-sized files are never read
+or hashed. For same-size files larger than 64 KiB, a prefix SHA-256 digest is
+compared before reading the full file in chunks, so identical content is
+detected across different subdirectories as well as within one directory
+without unnecessarily hashing non-matching files. Directory
 symlinks and Windows junctions (reparse points) are not followed,
 symlinked files are skipped, and a symlinked or junction ROOT is rejected
 (pass its target directory directly). Control characters in filenames
-are escaped in the report so they cannot spoof terminal output.
+are escaped in the report and progress output so they cannot spoof terminal
+output. On an interactive terminal, a single-line progress indicator is
+written to standard error while scanning (showing files scanned, duplicate
+files found, and the current path) and cleared before warnings and the
+report are printed; it is omitted when standard error is redirected.
 Unreadable files are reported as warnings and excluded from the results;
 the scan continues
 with the rest of the tree.
+
+Scan metadata and hashes are saved to `.dedup-cache.json` inside `ROOT` so
+repeat scans can reuse saved hashes for files whose size, modification time,
+and creation/change time are unchanged. If a file changes, its entry is
+invalidated and re-hashed on the next scan; deleted files are pruned from the
+cache, and files removed with `--trim` are dropped from the cache immediately.
+The cache file itself is excluded from duplicate scanning, and `--trim` still
+re-hashes retained copies and candidates immediately before deleting anything.
+When cached hashes are reused, a summary line reports how many full and prefix
+hashes were used from the cache. Pass `--rescan` to remove the cache file and
+force a fresh full scan.
 
 ## Usage
 
@@ -29,6 +46,9 @@ py .\dedup.py .\target --trim
 
 # Execute the expanded cleanup policy
 py .\dedup.py .\target --trim --all
+
+# Ignore and remove the cache file to force a full rescan
+py .\dedup.py .\target --rescan
 ```
 
 Without `--trim` the script is a dry run and deletes nothing, including when
