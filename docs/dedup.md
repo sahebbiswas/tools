@@ -7,10 +7,12 @@ supports Python 3.9 and newer.
 Every regular file in the tree is hashed with SHA-256, read in chunks, and
 grouped by digest across the whole tree, so identical content is detected
 across different subdirectories as well as within one directory. Directory
-symlinks are not followed, symlinked files are skipped, and a symlinked
-ROOT is rejected (pass its target directory directly). Control characters
-in filenames are escaped in the report so they cannot spoof terminal output. Unreadable files
-are reported as warnings and excluded from the results; the scan continues
+symlinks and Windows junctions (reparse points) are not followed,
+symlinked files are skipped, and a symlinked or junction ROOT is rejected
+(pass its target directory directly). Control characters in filenames
+are escaped in the report so they cannot spoof terminal output.
+Unreadable files are reported as warnings and excluded from the results;
+the scan continues
 with the rest of the tree.
 
 ## Usage
@@ -67,7 +69,8 @@ member of a group is numbered or `.bak`, one deterministic member is kept.
   validated quarantined file is deleted, so a replacement created at the
   original path during validation is never touched. A candidate whose
   content changed since the scan is restored (without overwriting anything
-  recreated at its path) and skipped with a warning. A group is skipped
+  recreated at its path, including on filesystems without hard links) and
+  skipped with a warning. A group is skipped
   entirely if no retained copy still matches the scanned content.
 - Filesystem errors are reported as warnings, processing continues where
   safe, and the exit status is non-zero when any warning occurred. A root

@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -274,6 +275,7 @@ def test_help_documents_patterns_and_rules():
     assert "my_file_1.pdf" in result.stdout
     assert "--trim" in result.stdout
     assert ".bak" in result.stdout
+    assert "junction" in result.stdout
 
 
 # --- review regressions -----------------------------------------------------
@@ -340,3 +342,89 @@ def test_control_characters_in_filenames_are_escaped(tmp_path):
     assert "\x1b" not in result.stdout
     assert "\\x1b[31m" in result.stdout
     assert "line\\nbreak" in result.stdout
+
+
+def test_trim_changed_candidate_restored_without_hard_links(
+        tmp_path, monkeypatch):
+    # Filesystems without hard links (FAT/exFAT) reject os.link; the
+    # changed candidate must still come back to its original path.
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    candidate.write_bytes(b"changed after scan")
+
+    def no_hard_links(*args, **kwargs):
+        raise PermissionError(1, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.read_bytes() == b"changed after scan"
+    assert not list(tmp_path.glob(".dedup-quarantine-*"))
+    assert any("changed since the scan; not removed" in w
+               for w in trim_warnings)
+
+
+def test_trim_restore_without_hard_links_never_overwrites_recreated(
+        tmp_path, monkeypatch):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    candidate.write_bytes(b"changed after scan")
+    real_hash = dedup.hash_file
+    recreated = []
+
+    def hash_then_recreate(path):
+        digest = real_hash(path)
+        if path != original and not recreated:
+            recreated.append(True)
+            candidate.write_bytes(b"recreated")
+        return digest
+
+    def no_hard_links(*args, **kwargs):
+        raise PermissionError(1, "hard links unsupported")
+
+    monkeypatch.setattr(dedup, "hash_file", hash_then_recreate)
+    monkeypatch.setattr(os, "link", no_hard_links)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    # The recreated file is untouched; the changed candidate is reported
+    # at its quarantine path rather than overwriting it.
+    assert candidate.read_bytes() == b"recreated"
+    quarantined = list(tmp_path.glob(".dedup-quarantine-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == b"changed after scan"
+    assert any("could not be restored" in w for w in trim_warnings)
+
+
+def test_reparse_point_detection():
+    # Windows junctions carry FILE_ATTRIBUTE_REPARSE_POINT (0x400) in the
+    # lstat result even though is_symlink() is False for them.
+    junction = SimpleNamespace(st_file_attributes=0x400 | 0x10)
+    plain_dir = SimpleNamespace(st_file_attributes=0x10)
+    posix = SimpleNamespace()
+    assert dedup._is_reparse_point(junction) is True
+    assert dedup._is_reparse_point(plain_dir) is False
+    assert dedup._is_reparse_point(posix) is False
+
+
+def test_scan_does_not_descend_into_directory_links(tmp_path, monkeypatch):
+    write(tmp_path, "kept.txt")
+    write(tmp_path, "junction/secret.txt")
+    monkeypatch.setattr(
+        dedup, "_is_directory_link",
+        lambda path: path.name == "junction", raising=False)
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    scanned = [path for paths in groups.values() for path in paths]
+    assert scanned == [tmp_path / "kept.txt"]
+
+
+def test_junction_root_is_rejected(tmp_path, monkeypatch, capsys):
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    monkeypatch.setattr(dedup, "_is_directory_link",
+                        lambda path: True, raising=False)
+    assert dedup.main([str(tmp_path), "--trim"]) == 2
+    assert "junction" in capsys.readouterr().err
+    assert candidate.exists()

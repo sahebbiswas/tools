@@ -43,6 +43,10 @@ RESET = "\033[0m"
 
 _CONTROL_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
+# Windows FILE_ATTRIBUTE_REPARSE_POINT: set on directory junctions and
+# other reparse points, which Path.is_symlink() does not report.
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
 
 def _display(text: object) -> str:
     """Escape control characters so untrusted names cannot spoof output."""
@@ -56,6 +60,27 @@ def _display(text: object) -> str:
         else:
             out.append(char)
     return "".join(out)
+
+
+def _is_reparse_point(result: os.stat_result) -> bool:
+    """True when a Windows lstat result carries the reparse-point flag."""
+    attributes = getattr(result, "st_file_attributes", 0)
+    return bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_directory_link(path: Path) -> bool:
+    """True for a directory symlink or a Windows junction/reparse point.
+
+    Junctions are not reported by Path.is_symlink(), so without the
+    reparse-point check os.walk would descend into their target.
+    """
+    if path.is_symlink():
+        return True
+    try:
+        return _is_reparse_point(os.lstat(path))
+    except OSError:
+        # Leave it to os.walk, whose error handler reports the problem.
+        return False
 
 
 def hash_file(path: Path) -> str:
@@ -74,8 +99,9 @@ def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
     """Hash every regular file under *root*.
 
     Returns ``(groups, warnings)`` where *groups* maps a digest to the sorted
-    full paths sharing it.  Directory symlinks are not followed and symlinked
-    files are skipped, so the scan stays inside the requested tree.
+    full paths sharing it.  Directory symlinks and Windows junctions are
+    not followed and symlinked files are skipped, so the scan stays inside
+    the requested tree.
     Unreadable files produce a warning and are left out of the mapping rather
     than being silently treated as unique.
     """
@@ -87,10 +113,11 @@ def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
             _display(error.filename or root), error.strerror or error))
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
-        # Deterministic order; never descend into symlinked directories.
+        # Deterministic order; never descend into linked directories
+        # (symlinks or Windows junctions/reparse points).
         dirnames[:] = sorted(
             name for name in dirnames
-            if not Path(dirpath, name).is_symlink()
+            if not _is_directory_link(Path(dirpath, name))
         )
         for name in sorted(filenames):
             path = Path(dirpath, name)
@@ -259,7 +286,8 @@ def render_report(root: Path, groups: Dict[str, List[Path]], expanded: bool,
         lines.append("")
 
     if not ordered:
-        lines.append("No duplicate files found under {}.".format(_display(root)))
+        lines.append("No duplicate files found under {}.".format(
+            _display(root)))
     else:
         lines.append(
             "{} duplicate group(s), {} file(s), {} {} for removal.".format(
@@ -268,7 +296,61 @@ def render_report(root: Path, groups: Dict[str, List[Path]], expanded: bool,
     return "\n".join(lines), total_candidates
 
 
-def trim_groups(groups: Dict[str, List[Path]], expanded: bool) -> Tuple[int, List[str]]:
+def _restore_quarantine(quarantine: Path, path: Path) -> bool:
+    """Move a quarantined file back to *path* without overwriting anything.
+
+    Returns True when the file is back at *path* and the quarantine name
+    is gone, False when it is back but the quarantine name could not be
+    removed (the caller warns about the extra copy).  Raises OSError when
+    the file could not be restored and remains at the quarantine path.
+    """
+    if quarantine.is_symlink():
+        if os.path.lexists(path):
+            raise OSError("original path recreated")
+        os.rename(quarantine, path)
+        return True
+    try:
+        # A hard link is the atomic no-overwrite restore: it fails rather
+        # than replacing anything recreated at the original path.
+        os.link(quarantine, path)
+    except OSError:
+        # Filesystems without hard links (FAT/exFAT and similar) reject
+        # os.link even when the original path is still free, so fall back
+        # to a rename that still cannot overwrite a recreated file.
+        if os.name == "nt":
+            # Windows rename already refuses to replace an existing path.
+            os.rename(quarantine, path)
+            return True
+        # Claim the original path exclusively first; if anything was
+        # recreated there this fails and the quarantine copy is left
+        # untouched.  Renaming over our own placeholder then cannot
+        # clobber a recreated file.
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+        placeholder = os.fstat(descriptor)
+        os.close(descriptor)
+        try:
+            os.rename(quarantine, path)
+        except OSError:
+            try:
+                current = os.lstat(path)
+                if (current.st_ino == placeholder.st_ino
+                        and current.st_dev == placeholder.st_dev):
+                    os.unlink(path)
+            except OSError:
+                pass
+            raise
+        return True
+    try:
+        quarantine.unlink()
+    except OSError:
+        # Restored, but the quarantine name remains; caller warns.
+        return False
+    return True
+
+
+def trim_groups(groups: Dict[str, List[Path]],
+                expanded: bool) -> Tuple[int, List[str]]:
     """Delete the selected candidates, revalidating content first.
 
     Returns ``(removed, warnings)``.  A group is skipped entirely when no
@@ -334,21 +416,20 @@ def trim_groups(groups: Dict[str, List[Path]], expanded: bool) -> Tuple[int, Lis
             # Changed since the scan: put it back without overwriting
             # anything created at the original path in the meantime.
             try:
-                if quarantine.is_symlink():
-                    if os.path.lexists(path):
-                        raise OSError("original path recreated")
-                    os.rename(quarantine, path)
-                else:
-                    os.link(quarantine, path)
-                    quarantine.unlink()
-                warnings.append(
-                    "warning: {} changed since the scan; not "
-                    "removed".format(_display(path)))
+                clean = _restore_quarantine(quarantine, path)
             except OSError:
                 warnings.append(
                     "warning: {} changed since the scan and could not be "
                     "restored; left at {}".format(_display(path),
                                                   _display(quarantine)))
+            else:
+                warnings.append(
+                    "warning: {} changed since the scan; not "
+                    "removed".format(_display(path)))
+                if not clean:
+                    warnings.append(
+                        "warning: extra copy of {} left at {}".format(
+                            _display(path), _display(quarantine)))
     return removed, warnings
 
 
@@ -369,12 +450,16 @@ def build_parser() -> argparse.ArgumentParser:
             "is kept). --all additionally makes numbered variants and .bak "
             "files candidates anywhere in an identical-content group. At "
             "least one file per duplicate group is always kept, and each "
-            "candidate is re-hashed immediately before removal.\n\n"
+            "candidate is re-hashed immediately before removal. Directory "
+            "symlinks and Windows junctions are not followed, and a "
+            "symlinked or junction ROOT is rejected.\n\n"
             "Examples:\n"
             "  py .\\dedup.py .\\target              preview default policy\n"
             "  py .\\dedup.py .\\target --all        preview expanded policy\n"
-            "  py .\\dedup.py .\\target --trim       remove default candidates\n"
-            "  py .\\dedup.py .\\target --trim --all remove expanded candidates"),
+            "  py .\\dedup.py .\\target --trim       "
+            "remove default candidates\n"
+            "  py .\\dedup.py .\\target --trim --all "
+            "remove expanded candidates"),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("root", metavar="ROOT",
                         help="directory tree to scan recursively")
@@ -392,9 +477,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     root = Path(args.root).absolute()
-    if root.is_symlink():
-        print("error: {} is a symlink; pass its target directory "
-              "directly".format(_display(args.root)), file=sys.stderr)
+    if _is_directory_link(root):
+        print("error: {} is a symlink or junction; pass its target "
+              "directory directly".format(_display(args.root)),
+              file=sys.stderr)
         return 2
     if not root.is_dir():
         print("error: {} is not a directory".format(_display(args.root)),
