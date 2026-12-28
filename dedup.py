@@ -30,6 +30,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, TextIO, Tuple
 
 CHUNK_SIZE = 1024 * 1024
+PARTIAL_HASH_SIZE = 64 * 1024
 _COPY_MARKER = re.compile(r"^(?P<base>.+?)(?: \(\d+\)|_\d+)$")
 
 GREEN = "\033[32m"
@@ -97,6 +99,14 @@ def hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _hash_prefix(path: Path) -> str:
+    """Return the SHA-256 hex digest of the first PARTIAL_HASH_SIZE bytes."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        digest.update(handle.read(PARTIAL_HASH_SIZE))
+    return digest.hexdigest()
+
+
 class _Progress:
     """Single-line live progress indicator written to a TTY stream."""
 
@@ -139,7 +149,11 @@ def scan(
     root: Path,
     progress: Optional[Callable[[int, int, Path], None]] = None,
 ) -> Tuple[Dict[str, List[Path]], List[str]]:
-    """Hash every regular file under *root*.
+    """Find byte-for-byte duplicate regular files under *root*.
+
+    Groups files by size first so unique-sized files are never read or hashed.
+    For same-size files larger than ``PARTIAL_HASH_SIZE``, a prefix digest is
+    compared before reading the full file for SHA-256.
 
     Returns ``(groups, warnings)`` where *groups* maps a digest to the sorted
     full paths sharing it.  Directory symlinks and Windows junctions are
@@ -148,13 +162,13 @@ def scan(
     Unreadable files produce a warning and are left out of the mapping rather
     than being silently treated as unique.
     If *progress* is given, it is called with
-    ``(files_scanned, duplicate_files_found, current_path)`` as each file is
-    processed.
+    ``(files_processed, duplicate_files_found, current_path)`` as files are
+    discovered and hashed.
     """
+    by_size: Dict[int, List[Path]] = {}
     groups: Dict[str, List[Path]] = {}
     warnings: List[str] = []
-    scanned = 0
-    duplicate_files = 0
+    discovered = 0
 
     def on_walk_error(error: OSError) -> None:
         warnings.append("warning: cannot scan {}: {}".format(
@@ -169,23 +183,59 @@ def scan(
         )
         for name in sorted(filenames):
             path = Path(dirpath, name)
-            if path.is_symlink() or not path.is_file():
-                continue
-            scanned += 1
-            if progress is not None:
-                progress(scanned, duplicate_files, path)
             try:
-                digest = hash_file(path)
+                info = os.lstat(path)
             except OSError as error:
-                warnings.append("warning: cannot read {}: {}".format(
+                warnings.append("warning: cannot stat {}: {}".format(
                     _display(path), error.strerror or error))
                 continue
-            bucket = groups.setdefault(digest, [])
-            bucket.append(path)
-            if len(bucket) == 2:
-                duplicate_files += 2
-            elif len(bucket) > 2:
-                duplicate_files += 1
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            discovered += 1
+            by_size.setdefault(info.st_size, []).append(path)
+            if progress is not None:
+                progress(discovered, 0, path)
+
+    hashed = 0
+    duplicate_files = 0
+    for size, paths in sorted(by_size.items()):
+        if len(paths) < 2:
+            continue
+        if size > PARTIAL_HASH_SIZE:
+            by_prefix: Dict[str, List[Path]] = {}
+            for path in paths:
+                if progress is not None:
+                    progress(hashed, duplicate_files, path)
+                try:
+                    prefix = _hash_prefix(path)
+                except OSError as error:
+                    warnings.append("warning: cannot read {}: {}".format(
+                        _display(path), error.strerror or error))
+                    continue
+                by_prefix.setdefault(prefix, []).append(path)
+            candidate_groups = [
+                bucket for bucket in by_prefix.values() if len(bucket) > 1
+            ]
+        else:
+            candidate_groups = [paths]
+
+        for bucket in candidate_groups:
+            for path in bucket:
+                hashed += 1
+                if progress is not None:
+                    progress(hashed, duplicate_files, path)
+                try:
+                    digest = hash_file(path)
+                except OSError as error:
+                    warnings.append("warning: cannot read {}: {}".format(
+                        _display(path), error.strerror or error))
+                    continue
+                group = groups.setdefault(digest, [])
+                group.append(path)
+                if len(group) == 2:
+                    duplicate_files += 2
+                elif len(group) > 2:
+                    duplicate_files += 1
 
     for paths in groups.values():
         paths.sort(key=str)

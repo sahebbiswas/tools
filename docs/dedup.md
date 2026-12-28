@@ -4,9 +4,11 @@ Recursively find byte-for-byte duplicate files under a directory and,
 optionally, remove redundant copies. The script is standard-library only and
 supports Python 3.9 and newer.
 
-Every regular file in the tree is hashed with SHA-256, read in chunks, and
-grouped by digest across the whole tree, so identical content is detected
-across different subdirectories as well as within one directory. Directory
+Regular files are grouped by size first so unique-sized files are never read
+or hashed. For same-size files larger than 64 KiB, a prefix SHA-256 digest is
+compared before reading the full file in chunks, so identical content is
+detected across different subdirectories as well as within one directory
+without unnecessarily hashing non-matching files. Directory
 symlinks and Windows junctions (reparse points) are not followed,
 symlinked files are skipped, and a symlinked or junction ROOT is rejected
 (pass its target directory directly). Control characters in filenames

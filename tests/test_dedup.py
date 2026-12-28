@@ -79,6 +79,7 @@ def test_scan_does_not_follow_directory_symlinks(tmp_path):
     write(outside, "secret.txt")
     root = tmp_path / "root"
     write(root, "kept.txt")
+    write(root, "kept_copy.txt")
     try:
         os.symlink(outside, root / "link", target_is_directory=True)
         os.symlink(outside / "secret.txt", root / "file-link.txt")
@@ -87,7 +88,7 @@ def test_scan_does_not_follow_directory_symlinks(tmp_path):
     groups, warnings = dedup.scan(root)
     assert warnings == []
     scanned = [path for paths in groups.values() for path in paths]
-    assert scanned == [root / "kept.txt"]
+    assert scanned == [root / "kept.txt", root / "kept_copy.txt"]
 
 
 def test_unreadable_file_warns_and_scan_continues(tmp_path, monkeypatch):
@@ -114,13 +115,62 @@ def test_scan_reports_progress_counts(tmp_path):
     write(tmp_path, "c.txt", b"unique")
     write(tmp_path, "d.txt", b"dup")
     events = []
-    dedup.scan(tmp_path, progress=lambda s, d, p: events.append((s, d, p.name)))
+    dedup.scan(
+        tmp_path,
+        progress=lambda s, d, p: events.append((s, d, p.name)))
+    # Discovery pass visits all 4 files; hashing pass skips unique-sized c.txt.
     assert events == [
         (1, 0, "a.txt"),
         (2, 0, "b.txt"),
-        (3, 2, "c.txt"),
-        (4, 2, "d.txt"),
+        (3, 0, "c.txt"),
+        (4, 0, "d.txt"),
+        (1, 0, "a.txt"),
+        (2, 0, "b.txt"),
+        (3, 2, "d.txt"),
     ]
+
+
+def test_scan_skips_hashing_unique_sized_files(tmp_path, monkeypatch):
+    write(tmp_path, "small.txt", b"1")
+    write(tmp_path, "medium.txt", b"12345")
+    write(tmp_path, "dup1.txt", b"same")
+    write(tmp_path, "dup2.txt", b"same")
+    hashed = []
+    real_hash = dedup.hash_file
+
+    def tracking_hash(path):
+        hashed.append(path.name)
+        return real_hash(path)
+
+    monkeypatch.setattr(dedup, "hash_file", tracking_hash)
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    assert sorted(hashed) == ["dup1.txt", "dup2.txt"]
+    assert len(groups) == 1
+
+
+def test_scan_uses_prefix_hash_for_large_same_size_files(
+        tmp_path, monkeypatch):
+    size = dedup.PARTIAL_HASH_SIZE + 1024
+    write(tmp_path, "diff_head_a.bin", b"A" * size)
+    write(tmp_path, "diff_head_b.bin", b"B" * size)
+    tail_a = b"C" * dedup.PARTIAL_HASH_SIZE + b"1" * 1024
+    tail_b = b"C" * dedup.PARTIAL_HASH_SIZE + b"2" * 1024
+    write(tmp_path, "same_head_a.bin", tail_a)
+    write(tmp_path, "same_head_b.bin", tail_b)
+    hashed = []
+    real_hash = dedup.hash_file
+
+    def tracking_hash(path):
+        hashed.append(path.name)
+        return real_hash(path)
+
+    monkeypatch.setattr(dedup, "hash_file", tracking_hash)
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    # diff_head files are eliminated by prefix hash without a full read.
+    assert sorted(hashed) == ["same_head_a.bin", "same_head_b.bin"]
+    assert all(len(paths) == 1 for paths in groups.values())
 
 
 def test_progress_line_updates_truncates_and_clears(monkeypatch):
@@ -458,6 +508,7 @@ def test_reparse_point_detection():
 
 def test_scan_does_not_descend_into_directory_links(tmp_path, monkeypatch):
     write(tmp_path, "kept.txt")
+    write(tmp_path, "kept_copy.txt")
     write(tmp_path, "junction/secret.txt")
     monkeypatch.setattr(
         dedup, "_is_directory_link",
@@ -465,7 +516,7 @@ def test_scan_does_not_descend_into_directory_links(tmp_path, monkeypatch):
     groups, warnings = dedup.scan(tmp_path)
     assert warnings == []
     scanned = [path for paths in groups.values() for path in paths]
-    assert scanned == [tmp_path / "kept.txt"]
+    assert scanned == [tmp_path / "kept.txt", tmp_path / "kept_copy.txt"]
 
 
 def test_junction_root_is_rejected(tmp_path, monkeypatch, capsys):
