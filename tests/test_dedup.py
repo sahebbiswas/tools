@@ -1,3 +1,4 @@
+import io
 import os
 import subprocess
 import sys
@@ -123,13 +124,13 @@ def test_scan_reports_progress_counts(tmp_path):
 
 
 def test_progress_line_updates_truncates_and_clears(monkeypatch):
-    import io
     stream = io.StringIO()
     monkeypatch.setattr(
         dedup.shutil, "get_terminal_size",
         lambda fallback: os.terminal_size((50, 20)))
     progress = dedup._Progress(stream)
-    long_path = Path("very/long/directory/structure/that/exceeds/width/file.txt")
+    long_path = Path(
+        "very/long/directory/structure/that/exceeds/width/file.txt")
     progress.update(1, 0, long_path, force=True)
     output = stream.getvalue()
     assert output.startswith("\rScanning: 1 file(s), 0 dup(s) | ...")

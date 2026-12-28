@@ -10,7 +10,11 @@ across different subdirectories as well as within one directory. Directory
 symlinks and Windows junctions (reparse points) are not followed,
 symlinked files are skipped, and a symlinked or junction ROOT is rejected
 (pass its target directory directly). Control characters in filenames
-are escaped in the report so they cannot spoof terminal output.
+are escaped in the report and progress output so they cannot spoof terminal
+output. On an interactive terminal, a single-line progress indicator is
+written to standard error while scanning (showing files scanned, duplicate
+files found, and the current path) and cleared before warnings and the
+report are printed; it is omitted when standard error is redirected.
 Unreadable files are reported as warnings and excluded from the results;
 the scan continues
 with the rest of the tree.
