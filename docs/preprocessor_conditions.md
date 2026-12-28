@@ -20,13 +20,13 @@ Analyze one file in text mode:
 py .\preprocessor_conditions.py .\source.c
 ```
 
-Emit the complete conditional tree as JSON:
+Emit concise JSON, which omits unchanged branches:
 
 ```powershell
 py .\preprocessor_conditions.py .\source.c --json
 ```
 
-By default, reports show dead or redundant branches and conditions whose simplified or contextual form differs from the source. Add `--verbose` to include unchanged branches:
+By default, reports show dead or redundant branches and conditions whose simplified or contextual form differs from the source. Add `--verbose` to include unchanged branches. For a complete JSON tree, use both flags:
 
 ```powershell
 py .\preprocessor_conditions.py .\source.c --verbose
@@ -39,7 +39,7 @@ Pass multiple files for batch analysis, or recursively scan a directory for `.c`
 py .\preprocessor_conditions.py --recursive .\src\ --json
 ```
 
-Batch JSON contains a `files` array with each path and its conditional tree. Batch text output labels reports with paths and, in concise mode, omits files with no displayed entries.
+Batch JSON contains a `files` array with each path and its conditional tree; unless `--verbose` is supplied, unchanged branches are omitted. Batch text output labels reports with paths and, in concise mode, omits files with no displayed entries.
 
 ## Expression model and limitations
 
