@@ -8,6 +8,7 @@ A small collection of Windows-oriented utility scripts.
 - [`exif_fix.py`](#exif_fixpy) — create JPEG copies with updated capture time and GPS metadata.
 - [`preprocessor_conditions.py`](#preprocessor_conditionspy) — analyze Boolean C/C++ preprocessor condition trees.
 - [`file-github-issues`](#file-github-issues) — create a batch of GitHub issues from a Markdown file.
+- [Contributing](#contributing) — contribution, coding, testing, and documentation guidelines.
 
 ## `colors3.py`
 
@@ -264,6 +265,10 @@ Override the Markdown file's `repo:` value when needed:
 
 The script requires PowerShell 5.1 or later. Its `-DelaySeconds` parameter
 accepts the desired number of seconds between issue creations (default: `1`).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the project's coding practices, testing expectations, and guidance on keeping utility scripts simple and maintainable.
 
 ## License
 
