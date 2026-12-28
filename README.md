@@ -7,6 +7,7 @@ A small collection of standalone utilities for developer workflows, source-code 
 | Utility | Purpose | Documentation |
 |---|---|---|
 | `colors3.py` | ANSI true-colour helpers for Python console programs on Windows. | [Colors guide](docs/colors3.md) |
+| `dedup.py` | Find byte-for-byte duplicate files recursively and optionally trim redundant numbered or `.bak` copies. | [Dedup guide](docs/dedup.md) |
 | `exif_fix.py` | Create JPEG copies with updated capture-time and GPS metadata. | [EXIF guide](docs/exif_fix.md) |
 | `preprocessor_conditions.py` | Analyze and simplify Boolean C/C++ preprocessor conditions. | [Preprocessor conditions guide](docs/preprocessor_conditions.md) |
 | `file-github-issues` | Create GitHub issues in a batch from structured Markdown using PowerShell and GitHub CLI. | [GitHub issue batch guide](docs/file-github-issues.md) |

@@ -1,0 +1,524 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "dedup.py"
+sys.path.insert(0, str(SCRIPT.parent))
+
+import dedup  # noqa: E402
+
+
+def write(root, relative, content=b"same content"):
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def run(root, *args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), str(root), *args],
+        capture_output=True, text=True)
+
+
+def existing(root):
+    return sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*") if path.is_file())
+
+
+# --- name recognition -------------------------------------------------------
+
+@pytest.mark.parametrize("name,expected", [
+    ("my_file (1).pdf", "my_file.pdf"),
+    ("my_file (12).pdf", "my_file.pdf"),
+    ("my_file_1.pdf", "my_file.pdf"),
+    ("my_file_12.pdf", "my_file.pdf"),
+    ("archive.tar (2).gz", "archive.tar.gz"),
+    ("noext (3)", "noext"),
+    ("my_file.pdf", None),
+    ("my_file (draft).pdf", None),
+    ("my_file_1a.pdf", None),
+    ("2024_report.pdf", None),
+])
+def test_unnumbered_name(name, expected):
+    assert dedup.unnumbered_name(Path(name)) == expected
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("file.bak", True),
+    ("file.pdf.bak", True),
+    ("file.BAK", True),
+    ("file.bak.pdf", False),
+    (".bak", False),
+])
+def test_is_backup(name, expected):
+    assert dedup.is_backup(Path(name)) is expected
+
+
+# --- scanning ---------------------------------------------------------------
+
+def test_scan_groups_cross_directory_duplicates(tmp_path):
+    write(tmp_path, "a/one.txt")
+    write(tmp_path, "b/deep/two.txt")
+    write(tmp_path, "b/unique.txt", b"different")
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    duplicates = [paths for paths in groups.values() if len(paths) > 1]
+    assert len(duplicates) == 1
+    assert [path.name for path in duplicates[0]] == ["one.txt", "two.txt"]
+
+
+def test_scan_does_not_follow_directory_symlinks(tmp_path):
+    outside = tmp_path / "outside"
+    write(outside, "secret.txt")
+    root = tmp_path / "root"
+    write(root, "kept.txt")
+    try:
+        os.symlink(outside, root / "link", target_is_directory=True)
+        os.symlink(outside / "secret.txt", root / "file-link.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    groups, warnings = dedup.scan(root)
+    assert warnings == []
+    scanned = [path for paths in groups.values() for path in paths]
+    assert scanned == [root / "kept.txt"]
+
+
+def test_unreadable_file_warns_and_scan_continues(tmp_path, monkeypatch):
+    write(tmp_path, "good.txt")
+    write(tmp_path, "bad.txt")
+    real_hash = dedup.hash_file
+
+    def flaky(path):
+        if path.name == "bad.txt":
+            raise PermissionError(13, "Permission denied")
+        return real_hash(path)
+
+    monkeypatch.setattr(dedup, "hash_file", flaky)
+    groups, warnings = dedup.scan(tmp_path)
+    assert len(warnings) == 1
+    assert "bad.txt" in warnings[0]
+    scanned = [path.name for paths in groups.values() for path in paths]
+    assert scanned == ["good.txt"]
+
+
+# --- default policy ---------------------------------------------------------
+
+def test_default_preview_selects_only_same_directory_numbered_copy(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    write(tmp_path, "my_file_2.pdf")
+    write(tmp_path, "elsewhere/my_file (3).pdf")   # different directory
+    write(tmp_path, "other.pdf")                    # same dir, other name
+    result = run(tmp_path)
+    assert result.returncode == 0
+    assert "my_file.pdf [keep]" in result.stdout
+    assert "my_file (1).pdf [would remove]" in result.stdout
+    assert "my_file_2.pdf [would remove]" in result.stdout
+    assert "my_file (3).pdf [keep]" in result.stdout
+    assert "other.pdf [keep]" in result.stdout
+    assert "not eligible" in result.stdout
+    # Dry run deletes nothing.
+    assert len(existing(tmp_path)) == 5
+
+
+def test_default_trim_removes_numbered_copies_keeps_original(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    write(tmp_path, "sub/my_file (1).pdf")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file.pdf", "sub/my_file (1).pdf"]
+
+
+def test_default_different_extension_is_not_a_candidate(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).txt")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file (1).txt", "my_file.pdf"]
+
+
+def test_default_only_numbered_variants_keep_one(tmp_path):
+    write(tmp_path, "my_file (1).pdf")
+    write(tmp_path, "my_file (2).pdf")
+    write(tmp_path, "my_file_3.pdf")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file (1).pdf"]
+
+
+def test_default_lone_numbered_copy_without_original_is_kept(tmp_path):
+    write(tmp_path, "my_file (1).pdf")
+    write(tmp_path, "unrelated.pdf")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file (1).pdf", "unrelated.pdf"]
+
+
+def test_default_bak_file_is_not_a_candidate(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file.pdf.bak")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file.pdf", "my_file.pdf.bak"]
+
+
+# --- --all policy -----------------------------------------------------------
+
+def test_all_alone_is_preview_only(tmp_path):
+    write(tmp_path, "a/my_file.pdf")
+    write(tmp_path, "b/my_file (1).pdf")
+    write(tmp_path, "c/backup.bak")
+    result = run(tmp_path, "--all")
+    assert result.returncode == 0
+    assert "my_file (1).pdf [would remove]" in result.stdout
+    assert "backup.bak [would remove]" in result.stdout
+    assert len(existing(tmp_path)) == 3
+
+
+def test_all_trim_removes_numbered_and_bak_across_directories(tmp_path):
+    write(tmp_path, "a/my_file.pdf")
+    write(tmp_path, "b/my_file (1).pdf")
+    write(tmp_path, "c/anything.bak")
+    write(tmp_path, "d/plain.pdf")
+    result = run(tmp_path, "--trim", "--all")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["a/my_file.pdf", "d/plain.pdf"]
+
+
+def test_all_group_of_only_numbered_and_bak_keeps_one(tmp_path):
+    write(tmp_path, "a/my_file (1).pdf")
+    write(tmp_path, "b/my_file_2.pdf")
+    write(tmp_path, "c/my_file.bak")
+    result = run(tmp_path, "--trim", "--all")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["a/my_file (1).pdf"]
+
+
+def test_all_never_removes_unnumbered_files(tmp_path):
+    write(tmp_path, "a/one.txt")
+    write(tmp_path, "b/two.txt")
+    write(tmp_path, "c/three.txt")
+    result = run(tmp_path, "--trim", "--all")
+    assert result.returncode == 0
+    assert len(existing(tmp_path)) == 3
+
+
+# --- safety -----------------------------------------------------------------
+
+def test_trim_revalidates_candidate_content(tmp_path, monkeypatch):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    candidate.write_bytes(b"changed after scan")
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.exists() and original.exists()
+    assert any("changed since the scan" in w for w in trim_warnings)
+
+
+def test_trim_skips_group_when_retained_copy_changed(tmp_path):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    original.write_bytes(b"changed after scan")
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.exists()
+    assert any("no retained copy" in w for w in trim_warnings)
+
+
+def test_select_candidates_never_covers_whole_group(tmp_path):
+    paths = [write(tmp_path, name) for name in
+             ("a (1).txt", "a (2).txt", "b.bak")]
+    for expanded in (False, True):
+        candidates = dedup.select_candidates(sorted(paths, key=str), expanded)
+        assert len(candidates) < len(paths)
+
+
+# --- CLI behaviour ----------------------------------------------------------
+
+def test_no_duplicates(tmp_path):
+    write(tmp_path, "one.txt", b"1")
+    write(tmp_path, "sub/two.txt", b"2")
+    result = run(tmp_path)
+    assert result.returncode == 0
+    assert "No duplicate files found" in result.stdout
+
+
+def test_redirected_output_has_no_ansi_colours(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    result = run(tmp_path)
+    assert "\033[" not in result.stdout
+
+
+def test_missing_root_is_an_error(tmp_path):
+    result = run(tmp_path / "does-not-exist")
+    assert result.returncode == 2
+    assert "not a directory" in result.stderr
+
+
+def test_help_documents_patterns_and_rules():
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--help"],
+        capture_output=True, text=True)
+    assert result.returncode == 0
+    assert "my_file (1).pdf" in result.stdout
+    assert "my_file_1.pdf" in result.stdout
+    assert "--trim" in result.stdout
+    assert ".bak" in result.stdout
+    assert "junction" in result.stdout
+
+
+# --- review regressions -----------------------------------------------------
+
+def test_trim_replacement_created_during_validation_survives(
+        tmp_path, monkeypatch):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    real_hash = dedup.hash_file
+    replaced = []
+
+    def hash_then_replace(path):
+        digest = real_hash(path)
+        if path != original and not replaced:
+            # Another process recreates the candidate path while the
+            # candidate is being validated.
+            replaced.append(True)
+            candidate.write_bytes(b"replacement")
+        return digest
+
+    monkeypatch.setattr(dedup, "hash_file", hash_then_replace)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 1
+    assert trim_warnings == []
+    assert candidate.read_bytes() == b"replacement"
+    assert original.exists()
+
+
+def test_trim_changed_candidate_restored_without_quarantine_left(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    candidate.write_bytes(b"changed after scan")
+    removed, _ = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.read_bytes() == b"changed after scan"
+    assert not list(tmp_path.glob(".dedup-quarantine-*"))
+
+
+def test_symlink_root_is_rejected(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    write(real, "my_file.pdf")
+    candidate = write(real, "my_file (1).pdf")
+    link = tmp_path / "link"
+    try:
+        os.symlink(real, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    result = run(link, "--trim")
+    assert result.returncode == 2
+    assert "symlink" in result.stderr
+    assert candidate.exists()
+
+
+def test_control_characters_in_filenames_are_escaped(tmp_path):
+    write(tmp_path, "evil\x1b[31m.txt")
+    write(tmp_path, "evil\x1b[31m (1).txt")
+    write(tmp_path, "line\nbreak.txt")
+    write(tmp_path, "line\nbreak (1).txt")
+    result = run(tmp_path)
+    assert result.returncode == 0
+    assert "\x1b" not in result.stdout
+    assert "\\x1b[31m" in result.stdout
+    assert "line\\nbreak" in result.stdout
+
+
+def test_trim_changed_candidate_restored_without_hard_links(
+        tmp_path, monkeypatch):
+    # Filesystems without hard links (FAT/exFAT) reject os.link; the
+    # changed candidate must still come back to its original path.
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    candidate.write_bytes(b"changed after scan")
+    candidate.chmod(0o640)
+
+    def no_hard_links(*args, **kwargs):
+        raise PermissionError(1, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.read_bytes() == b"changed after scan"
+    assert candidate.stat().st_mode & 0o777 == 0o640
+    assert not list(tmp_path.glob(".dedup-quarantine-*"))
+    assert any("changed since the scan; not removed" in w
+               for w in trim_warnings)
+
+
+def test_trim_restore_without_hard_links_never_overwrites_recreated(
+        tmp_path, monkeypatch):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    candidate.write_bytes(b"changed after scan")
+    real_hash = dedup.hash_file
+    recreated = []
+
+    def hash_then_recreate(path):
+        digest = real_hash(path)
+        if path != original and not recreated:
+            recreated.append(True)
+            candidate.write_bytes(b"recreated")
+        return digest
+
+    def no_hard_links(*args, **kwargs):
+        raise PermissionError(1, "hard links unsupported")
+
+    monkeypatch.setattr(dedup, "hash_file", hash_then_recreate)
+    monkeypatch.setattr(os, "link", no_hard_links)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    # The recreated file is untouched; the changed candidate is reported
+    # at its quarantine path rather than overwriting it.
+    assert candidate.read_bytes() == b"recreated"
+    quarantined = list(tmp_path.glob(".dedup-quarantine-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == b"changed after scan"
+    assert any("could not be restored" in w for w in trim_warnings)
+
+
+def test_reparse_point_detection():
+    # Windows junctions carry FILE_ATTRIBUTE_REPARSE_POINT (0x400) in the
+    # lstat result even though is_symlink() is False for them.
+    junction = SimpleNamespace(st_file_attributes=0x400 | 0x10)
+    plain_dir = SimpleNamespace(st_file_attributes=0x10)
+    posix = SimpleNamespace()
+    assert dedup._is_reparse_point(junction) is True
+    assert dedup._is_reparse_point(plain_dir) is False
+    assert dedup._is_reparse_point(posix) is False
+
+
+def test_scan_does_not_descend_into_directory_links(tmp_path, monkeypatch):
+    write(tmp_path, "kept.txt")
+    write(tmp_path, "junction/secret.txt")
+    monkeypatch.setattr(
+        dedup, "_is_directory_link",
+        lambda path: path.name == "junction", raising=False)
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    scanned = [path for paths in groups.values() for path in paths]
+    assert scanned == [tmp_path / "kept.txt"]
+
+
+def test_junction_root_is_rejected(tmp_path, monkeypatch, capsys):
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    monkeypatch.setattr(dedup, "_is_directory_link",
+                        lambda path: True, raising=False)
+    assert dedup.main([str(tmp_path), "--trim"]) == 2
+    assert "junction" in capsys.readouterr().err
+    assert candidate.exists()
+
+
+def test_trim_quarantine_unlink_failure_restores_candidate(
+        tmp_path, monkeypatch):
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    real_unlink = Path.unlink
+    failures = []
+
+    def fail_first_quarantine_unlink(self, *args, **kwargs):
+        if self.name.startswith(".dedup-quarantine-") and not failures:
+            failures.append(True)
+            raise PermissionError(13, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_first_quarantine_unlink)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    # The candidate is back at its original path, not stranded under the
+    # quarantine name.
+    assert candidate.read_bytes() == b"same content"
+    assert not list(tmp_path.glob(".dedup-quarantine-*"))
+    assert any("cannot remove" in w and "restored" in w
+               for w in trim_warnings)
+
+
+def test_trim_quarantine_unlink_failure_reports_quarantine_path(
+        tmp_path, monkeypatch):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    real_hash = dedup.hash_file
+    recreated = []
+
+    def hash_then_recreate(path):
+        digest = real_hash(path)
+        if path != original and not recreated:
+            recreated.append(True)
+            candidate.write_bytes(b"recreated")
+        return digest
+
+    real_unlink = Path.unlink
+
+    def fail_quarantine_unlink(self, *args, **kwargs):
+        if self.name.startswith(".dedup-quarantine-"):
+            raise PermissionError(13, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(dedup, "hash_file", hash_then_recreate)
+    monkeypatch.setattr(Path, "unlink", fail_quarantine_unlink)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    # Restore cannot overwrite the recreated file, so the validated
+    # candidate stays quarantined and the warning names that path.
+    assert candidate.read_bytes() == b"recreated"
+    quarantined = list(tmp_path.glob(".dedup-quarantine-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == b"same content"
+    assert any("left at" in w and quarantined[0].name in w
+               for w in trim_warnings)
+
+
+def test_trim_restore_placeholder_swap_never_overwrites(
+        tmp_path, monkeypatch):
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    candidate.write_bytes(b"changed after scan")
+
+    def no_hard_links(*args, **kwargs):
+        raise PermissionError(1, "hard links unsupported")
+
+    real_open = os.open
+
+    def swap_placeholder(path, flags, mode=0o777, **kwargs):
+        descriptor = real_open(path, flags, mode, **kwargs)
+        # Another process removes the exclusive placeholder and
+        # recreates the original path before restoration completes.
+        os.unlink(path)
+        Path(path).write_bytes(b"recreated")
+        return descriptor
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    monkeypatch.setattr(os, "open", swap_placeholder)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.read_bytes() == b"recreated"
+    quarantined = list(tmp_path.glob(".dedup-quarantine-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == b"changed after scan"
+    assert any("could not be restored" in w for w in trim_warnings)
