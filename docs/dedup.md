@@ -70,7 +70,9 @@ member of a group is numbered or `.bak`, one deterministic member is kept.
   original path during validation is never touched. A candidate whose
   content changed since the scan is restored (without overwriting anything
   recreated at its path, including on filesystems without hard links) and
-  skipped with a warning. A group is skipped
+  skipped with a warning; if deleting the quarantined file itself fails,
+  the candidate is likewise restored, or left at its quarantine path with
+  a warning naming that path when restoration is impossible. A group is skipped
   entirely if no retained copy still matches the scanned content.
 - Filesystem errors are reported as warnings, processing continues where
   safe, and the exit status is non-zero when any warning occurred. A root

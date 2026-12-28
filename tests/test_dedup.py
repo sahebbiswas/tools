@@ -352,6 +352,7 @@ def test_trim_changed_candidate_restored_without_hard_links(
     candidate = write(tmp_path, "my_file (1).pdf")
     groups, _ = dedup.scan(tmp_path)
     candidate.write_bytes(b"changed after scan")
+    candidate.chmod(0o640)
 
     def no_hard_links(*args, **kwargs):
         raise PermissionError(1, "hard links unsupported")
@@ -360,6 +361,7 @@ def test_trim_changed_candidate_restored_without_hard_links(
     removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
     assert removed == 0
     assert candidate.read_bytes() == b"changed after scan"
+    assert candidate.stat().st_mode & 0o777 == 0o640
     assert not list(tmp_path.glob(".dedup-quarantine-*"))
     assert any("changed since the scan; not removed" in w
                for w in trim_warnings)
@@ -428,3 +430,95 @@ def test_junction_root_is_rejected(tmp_path, monkeypatch, capsys):
     assert dedup.main([str(tmp_path), "--trim"]) == 2
     assert "junction" in capsys.readouterr().err
     assert candidate.exists()
+
+
+def test_trim_quarantine_unlink_failure_restores_candidate(
+        tmp_path, monkeypatch):
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    real_unlink = Path.unlink
+    failures = []
+
+    def fail_first_quarantine_unlink(self, *args, **kwargs):
+        if self.name.startswith(".dedup-quarantine-") and not failures:
+            failures.append(True)
+            raise PermissionError(13, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_first_quarantine_unlink)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    # The candidate is back at its original path, not stranded under the
+    # quarantine name.
+    assert candidate.read_bytes() == b"same content"
+    assert not list(tmp_path.glob(".dedup-quarantine-*"))
+    assert any("cannot remove" in w and "restored" in w
+               for w in trim_warnings)
+
+
+def test_trim_quarantine_unlink_failure_reports_quarantine_path(
+        tmp_path, monkeypatch):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    real_hash = dedup.hash_file
+    recreated = []
+
+    def hash_then_recreate(path):
+        digest = real_hash(path)
+        if path != original and not recreated:
+            recreated.append(True)
+            candidate.write_bytes(b"recreated")
+        return digest
+
+    real_unlink = Path.unlink
+
+    def fail_quarantine_unlink(self, *args, **kwargs):
+        if self.name.startswith(".dedup-quarantine-"):
+            raise PermissionError(13, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(dedup, "hash_file", hash_then_recreate)
+    monkeypatch.setattr(Path, "unlink", fail_quarantine_unlink)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    # Restore cannot overwrite the recreated file, so the validated
+    # candidate stays quarantined and the warning names that path.
+    assert candidate.read_bytes() == b"recreated"
+    quarantined = list(tmp_path.glob(".dedup-quarantine-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == b"same content"
+    assert any("left at" in w and quarantined[0].name in w
+               for w in trim_warnings)
+
+
+def test_trim_restore_placeholder_swap_never_overwrites(
+        tmp_path, monkeypatch):
+    write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    candidate.write_bytes(b"changed after scan")
+
+    def no_hard_links(*args, **kwargs):
+        raise PermissionError(1, "hard links unsupported")
+
+    real_open = os.open
+
+    def swap_placeholder(path, flags, mode=0o777, **kwargs):
+        descriptor = real_open(path, flags, mode, **kwargs)
+        # Another process removes the exclusive placeholder and
+        # recreates the original path before restoration completes.
+        os.unlink(path)
+        Path(path).write_bytes(b"recreated")
+        return descriptor
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    monkeypatch.setattr(os, "open", swap_placeholder)
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.read_bytes() == b"recreated"
+    quarantined = list(tmp_path.glob(".dedup-quarantine-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == b"changed after scan"
+    assert any("could not be restored" in w for w in trim_warnings)

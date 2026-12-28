@@ -305,48 +305,78 @@ def _restore_quarantine(quarantine: Path, path: Path) -> bool:
     the file could not be restored and remains at the quarantine path.
     """
     if quarantine.is_symlink():
-        if os.path.lexists(path):
-            raise OSError("original path recreated")
-        os.rename(quarantine, path)
-        return True
-    try:
-        # A hard link is the atomic no-overwrite restore: it fails rather
-        # than replacing anything recreated at the original path.
-        os.link(quarantine, path)
-    except OSError:
-        # Filesystems without hard links (FAT/exFAT and similar) reject
-        # os.link even when the original path is still free, so fall back
-        # to a rename that still cannot overwrite a recreated file.
-        if os.name == "nt":
-            # Windows rename already refuses to replace an existing path.
-            os.rename(quarantine, path)
-            return True
-        # Claim the original path exclusively first; if anything was
-        # recreated there this fails and the quarantine copy is left
-        # untouched.  Renaming over our own placeholder then cannot
-        # clobber a recreated file.
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                             0o600)
-        placeholder = os.fstat(descriptor)
-        os.close(descriptor)
+        # Link the symlink itself back; a rename could replace a file
+        # recreated at the original path after any existence check.
+        os.link(quarantine, path, follow_symlinks=False)
+    else:
         try:
-            os.rename(quarantine, path)
+            # A hard link is the atomic no-overwrite restore: it fails
+            # rather than replacing anything recreated at the original
+            # path.
+            os.link(quarantine, path)
         except OSError:
-            try:
-                current = os.lstat(path)
-                if (current.st_ino == placeholder.st_ino
-                        and current.st_dev == placeholder.st_dev):
-                    os.unlink(path)
-            except OSError:
-                pass
-            raise
-        return True
+            # Filesystems without hard links (FAT/exFAT and similar)
+            # reject os.link even when the original path is still free,
+            # so fall back to a restore that still cannot overwrite a
+            # recreated file.
+            if os.name == "nt":
+                # Windows rename already refuses to replace an existing
+                # path.
+                os.rename(quarantine, path)
+                return True
+            _restore_by_copy(quarantine, path)
     try:
         quarantine.unlink()
     except OSError:
         # Restored, but the quarantine name remains; caller warns.
         return False
     return True
+
+
+def _restore_by_copy(quarantine: Path, path: Path) -> None:
+    """Restore *quarantine* to *path* by copying, never overwriting.
+
+    The original path is claimed exclusively first, so a recreated file
+    makes the claim fail and is left untouched.  Content is copied into
+    that claimed file rather than renamed over it: if another process
+    swaps the placeholder for its own file mid-copy, the copy lands in
+    the now-unlinked placeholder, the inode check below notices, and
+    the quarantine copy is kept for the caller to report.
+    """
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    placeholder = os.fstat(descriptor)
+    try:
+        source_stat = os.stat(quarantine)
+        with quarantine.open("rb") as source, \
+                os.fdopen(descriptor, "wb") as target:
+            descriptor = -1  # owned by target now
+            while True:
+                chunk = source.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                target.write(chunk)
+            try:
+                os.fchmod(target.fileno(), source_stat.st_mode)
+                os.utime(target.fileno(),
+                         ns=(source_stat.st_atime_ns,
+                             source_stat.st_mtime_ns))
+            except OSError:
+                pass  # content restored; metadata is best-effort
+        current = os.lstat(path)
+        if (current.st_ino != placeholder.st_ino
+                or current.st_dev != placeholder.st_dev):
+            raise OSError("original path recreated during restore")
+    except BaseException:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            current = os.lstat(path)
+            if (current.st_ino == placeholder.st_ino
+                    and current.st_dev == placeholder.st_dev):
+                os.unlink(path)  # remove only our own placeholder
+        except OSError:
+            pass
+        raise
 
 
 def trim_groups(groups: Dict[str, List[Path]],
@@ -410,8 +440,28 @@ def trim_groups(groups: Dict[str, List[Path]],
                     quarantine.unlink()
                     removed += 1
                 except OSError as error:
-                    warnings.append("warning: cannot remove {}: {}".format(
-                        _display(path), error.strerror or error))
+                    # Deletion failed after the rename aside; put the
+                    # candidate back rather than stranding it under the
+                    # quarantine name, and name that path if the restore
+                    # also fails (e.g. the original path was recreated).
+                    try:
+                        clean = _restore_quarantine(quarantine, path)
+                    except OSError:
+                        warnings.append(
+                            "warning: cannot remove {}: {}; left at "
+                            "{}".format(_display(path),
+                                        error.strerror or error,
+                                        _display(quarantine)))
+                    else:
+                        warnings.append(
+                            "warning: cannot remove {}: {}; restored to "
+                            "its original path".format(
+                                _display(path), error.strerror or error))
+                        if not clean:
+                            warnings.append(
+                                "warning: extra copy of {} left at "
+                                "{}".format(_display(path),
+                                            _display(quarantine)))
                 continue
             # Changed since the scan: put it back without overwriting
             # anything created at the original path in the meantime.
