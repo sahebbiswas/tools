@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Find byte-for-byte duplicate files and optionally trim redundant copies.
+
+The scan is recursive and content based: every regular file under the root is
+hashed with SHA-256 (read in chunks) and grouped by digest across the whole
+tree.  Nothing is deleted unless ``--trim`` is supplied; ``--all`` on its own
+only widens the preview.
+
+Recognised copy-number markers, immediately before the final extension:
+
+- ``my_file (1).pdf`` (space, then a number in parentheses)
+- ``my_file_1.pdf`` (underscore, then a number)
+
+Default policy: a numbered copy is a removal candidate only when an identical
+file with the unnumbered name sits in the same directory.  If a directory
+holds only numbered variants of one name, the first (sorted) variant is kept
+and the rest are candidates.
+
+``--all`` policy: within each identical-content group, numbered variants and
+``.bak`` files are candidates wherever they are, even without a matching
+unnumbered name.  A non-numbered, non-``.bak`` file is preferred as the kept
+copy; if every member is numbered or ``.bak``, one deterministic member is
+kept.  At least one file per duplicate group is always retained.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+CHUNK_SIZE = 1024 * 1024
+_COPY_MARKER = re.compile(r"^(?P<base>.+?)(?: \(\d+\)|_\d+)$")
+
+GREEN = "\033[32m"
+RED = "\033[31m"
+RESET = "\033[0m"
+
+
+def hash_file(path: Path) -> str:
+    """Return the SHA-256 hex digest of *path*, reading in bounded chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
+    """Hash every regular file under *root*.
+
+    Returns ``(groups, warnings)`` where *groups* maps a digest to the sorted
+    full paths sharing it.  Directory symlinks are not followed and symlinked
+    files are skipped, so the scan stays inside the requested tree.
+    Unreadable files produce a warning and are left out of the mapping rather
+    than being silently treated as unique.
+    """
+    groups: Dict[str, List[Path]] = {}
+    warnings: List[str] = []
+
+    def on_walk_error(error: OSError) -> None:
+        warnings.append("warning: cannot scan {}: {}".format(
+            error.filename or root, error.strerror or error))
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
+        # Deterministic order; never descend into symlinked directories.
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if not Path(dirpath, name).is_symlink()
+        )
+        for name in sorted(filenames):
+            path = Path(dirpath, name)
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                digest = hash_file(path)
+            except OSError as error:
+                warnings.append("warning: cannot read {}: {}".format(
+                    path, error.strerror or error))
+                continue
+            groups.setdefault(digest, []).append(path)
+
+    for paths in groups.values():
+        paths.sort(key=str)
+    return groups, warnings
+
+
+def unnumbered_name(path: Path) -> Optional[str]:
+    """Return the filename with any copy-number marker removed, or None.
+
+    ``my_file (1).pdf`` -> ``my_file.pdf``; ``my_file_2.pdf`` ->
+    ``my_file.pdf``; ``my_file.pdf`` -> None (not a numbered copy).
+    """
+    match = _COPY_MARKER.match(path.stem)
+    if match is None:
+        return None
+    return match.group("base") + path.suffix
+
+
+def is_numbered(path: Path) -> bool:
+    return unnumbered_name(path) is not None
+
+
+def is_backup(path: Path) -> bool:
+    return path.suffix.lower() == ".bak" and len(path.name) > len(".bak")
+
+
+def _default_candidates(paths: Sequence[Path]) -> Set[Path]:
+    """Same-directory, same-basename numbered copies only."""
+    by_directory: Dict[Path, List[Path]] = {}
+    for path in paths:
+        by_directory.setdefault(path.parent, []).append(path)
+
+    candidates: Set[Path] = set()
+    for siblings in by_directory.values():
+        names = {path.name for path in siblings}
+        numbered_by_base: Dict[str, List[Path]] = {}
+        for path in siblings:
+            base = unnumbered_name(path)
+            if base is None:
+                continue
+            if base in names:
+                # The unnumbered original is present and identical; the
+                # numbered copy is redundant.
+                candidates.add(path)
+            else:
+                numbered_by_base.setdefault(base, []).append(path)
+        for variants in numbered_by_base.values():
+            if len(variants) > 1:
+                # Only numbered variants of this name: keep the first in
+                # sorted order, offer the rest.
+                variants.sort(key=str)
+                candidates.update(variants[1:])
+    return candidates
+
+
+def _all_candidates(paths: Sequence[Path]) -> Set[Path]:
+    """Numbered and .bak members anywhere in the group."""
+    eligible = [path for path in paths if is_numbered(path) or is_backup(path)]
+    if len(eligible) == len(paths):
+        # Every member looks disposable; retain one deterministic copy.
+        return set(eligible[1:])
+    return set(eligible)
+
+
+def select_candidates(paths: Sequence[Path], expanded: bool) -> Set[Path]:
+    """Choose removal candidates from one duplicate group.
+
+    *paths* must be sorted.  The result never covers the whole group, so at
+    least one copy is always retained.
+    """
+    if expanded:
+        candidates = _all_candidates(paths)
+    else:
+        candidates = _default_candidates(paths)
+    if len(candidates) >= len(paths):
+        candidates.discard(paths[0])
+    return candidates
+
+
+def _colour(text: str, code: str, use_colour: bool) -> str:
+    return "{}{}{}".format(code, text, RESET) if use_colour else text
+
+
+def _render_tree(root: Path, paths: Sequence[Path], candidates: Set[Path],
+                 trim: bool, use_colour: bool) -> List[str]:
+    """Render one duplicate group as a directory tree of relative paths."""
+    # Nested dict trie: name -> children; a leaf maps to its full path.
+    tree: Dict[str, object] = {}
+    for path in paths:
+        node = tree
+        parts = path.relative_to(root).parts
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})  # type: ignore[assignment]
+        node[parts[-1]] = path
+
+    lines = [str(root)]
+
+    def walk(node: Dict[str, object], prefix: str) -> None:
+        entries = sorted(node.items(), key=lambda item: item[0])
+        for index, (name, child) in enumerate(entries):
+            last = index == len(entries) - 1
+            branch = "`-- " if last else "|-- "
+            extension = "    " if last else "|   "
+            if isinstance(child, dict):
+                lines.append("{}{}{}/".format(prefix, branch, name))
+                walk(child, prefix + extension)
+            else:
+                if child in candidates:
+                    label = "remove" if trim else "would remove"
+                    text = "{} [{}]".format(name, label)
+                    text = _colour(text, RED, use_colour)
+                else:
+                    text = _colour("{} [keep]".format(name), GREEN,
+                                   use_colour)
+                lines.append("{}{}{}".format(prefix, branch, text))
+
+    walk(tree, "")
+    return lines
+
+
+def render_report(root: Path, groups: Dict[str, List[Path]], expanded: bool,
+                  trim: bool, use_colour: bool) -> Tuple[str, int]:
+    """Build the human-readable plan; also return the candidate count."""
+    duplicates = {digest: paths for digest, paths in groups.items()
+                  if len(paths) > 1}
+    # Deterministic group order: by first path in each group.
+    ordered = sorted(duplicates.items(), key=lambda item: str(item[1][0]))
+
+    mode = "trim" if trim else "dry run"
+    policy = "--all" if expanded else "default"
+    lines = ["Mode: {} ({} policy)".format(mode, policy)]
+    if not trim:
+        lines.append("Nothing will be deleted; pass --trim to remove the "
+                     "files marked [would remove].")
+    lines.append("")
+
+    total_candidates = 0
+    total_files = 0
+    for number, (digest, paths) in enumerate(ordered, start=1):
+        candidates = select_candidates(paths, expanded)
+        total_candidates += len(candidates)
+        total_files += len(paths)
+        lines.append("Duplicate group {} (sha256 {}, {} files)".format(
+            number, digest[:12], len(paths)))
+        lines.extend(_render_tree(root, paths, candidates, trim, use_colour))
+        kept = len(paths) - len(candidates)
+        if kept > 1:
+            lines.append(
+                "  note: {} identical file(s) are not eligible for removal "
+                "under the {} policy and will be kept".format(kept - 1
+                                                              if candidates
+                                                              else kept,
+                                                              policy))
+        lines.append("")
+
+    if not ordered:
+        lines.append("No duplicate files found under {}.".format(root))
+    else:
+        lines.append(
+            "{} duplicate group(s), {} file(s), {} {} for removal.".format(
+                len(ordered), total_files, total_candidates,
+                "selected" if trim else "that would be selected"))
+    return "\n".join(lines), total_candidates
+
+
+def trim_groups(groups: Dict[str, List[Path]], expanded: bool) -> Tuple[int, List[str]]:
+    """Delete the selected candidates, revalidating content first.
+
+    Returns ``(removed, warnings)``.  A group is skipped entirely when no
+    retained copy still exists with the scanned content, and a candidate
+    whose content changed since the scan is left alone.
+    """
+    removed = 0
+    warnings: List[str] = []
+    duplicates = {digest: paths for digest, paths in groups.items()
+                  if len(paths) > 1}
+    for digest, paths in sorted(duplicates.items(),
+                                 key=lambda item: str(item[1][0])):
+        candidates = select_candidates(paths, expanded)
+        if not candidates:
+            continue
+        retained = [path for path in paths if path not in candidates]
+        retained_ok = False
+        for path in retained:
+            try:
+                if not path.is_symlink() and hash_file(path) == digest:
+                    retained_ok = True
+                    break
+            except OSError:
+                continue
+        if not retained_ok:
+            warnings.append(
+                "warning: no retained copy of group {} still matches the "
+                "scan; skipping its {} candidate(s)".format(
+                    digest[:12], len(candidates)))
+            continue
+        for path in sorted(candidates, key=str):
+            try:
+                if path.is_symlink() or hash_file(path) != digest:
+                    warnings.append(
+                        "warning: {} changed since the scan; not "
+                        "removed".format(path))
+                    continue
+                path.unlink()
+                removed += 1
+            except OSError as error:
+                warnings.append("warning: cannot remove {}: {}".format(
+                    path, error.strerror or error))
+    return removed, warnings
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dedup.py",
+        description=(
+            "Recursively find byte-for-byte duplicate files under ROOT "
+            "(SHA-256, grouped across the whole tree) and preview which "
+            "redundant copies could be removed. Nothing is deleted unless "
+            "--trim is given."),
+        epilog=(
+            "Recognised copy-number markers, immediately before the final "
+            "extension: 'my_file (1).pdf' and 'my_file_1.pdf'. Default "
+            "policy: only a numbered copy whose identical unnumbered "
+            "original is in the same directory is a candidate (if only "
+            "numbered variants of a name exist in a directory, the first "
+            "is kept). --all additionally makes numbered variants and .bak "
+            "files candidates anywhere in an identical-content group. At "
+            "least one file per duplicate group is always kept, and each "
+            "candidate is re-hashed immediately before removal.\n\n"
+            "Examples:\n"
+            "  py .\\dedup.py .\\target              preview default policy\n"
+            "  py .\\dedup.py .\\target --all        preview expanded policy\n"
+            "  py .\\dedup.py .\\target --trim       remove default candidates\n"
+            "  py .\\dedup.py .\\target --trim --all remove expanded candidates"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("root", metavar="ROOT",
+                        help="directory tree to scan recursively")
+    parser.add_argument(
+        "--all", action="store_true", dest="expanded",
+        help="also select numbered-name and .bak duplicates across "
+             "directories (preview only unless --trim is also given)")
+    parser.add_argument(
+        "--trim", action="store_true",
+        help="actually delete the selected candidates "
+             "(default: dry-run preview)")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    root = Path(args.root).absolute()
+    if not root.is_dir():
+        print("error: {} is not a directory".format(args.root),
+              file=sys.stderr)
+        return 2
+
+    groups, warnings = scan(root)
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+
+    use_colour = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    report, _ = render_report(root, groups, args.expanded, args.trim,
+                              use_colour)
+    print(report)
+
+    exit_code = 1 if warnings else 0
+    if args.trim:
+        removed, trim_warnings = trim_groups(groups, args.expanded)
+        for warning in trim_warnings:
+            print(warning, file=sys.stderr)
+        print("Removed {} file(s).".format(removed))
+        if trim_warnings:
+            exit_code = 1
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

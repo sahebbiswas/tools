@@ -1,0 +1,276 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "dedup.py"
+sys.path.insert(0, str(SCRIPT.parent))
+
+import dedup  # noqa: E402
+
+
+def write(root, relative, content=b"same content"):
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def run(root, *args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), str(root), *args],
+        capture_output=True, text=True)
+
+
+def existing(root):
+    return sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*") if path.is_file())
+
+
+# --- name recognition -------------------------------------------------------
+
+@pytest.mark.parametrize("name,expected", [
+    ("my_file (1).pdf", "my_file.pdf"),
+    ("my_file (12).pdf", "my_file.pdf"),
+    ("my_file_1.pdf", "my_file.pdf"),
+    ("my_file_12.pdf", "my_file.pdf"),
+    ("archive.tar (2).gz", "archive.tar.gz"),
+    ("noext (3)", "noext"),
+    ("my_file.pdf", None),
+    ("my_file (draft).pdf", None),
+    ("my_file_1a.pdf", None),
+    ("2024_report.pdf", None),
+])
+def test_unnumbered_name(name, expected):
+    assert dedup.unnumbered_name(Path(name)) == expected
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("file.bak", True),
+    ("file.pdf.bak", True),
+    ("file.BAK", True),
+    ("file.bak.pdf", False),
+    (".bak", False),
+])
+def test_is_backup(name, expected):
+    assert dedup.is_backup(Path(name)) is expected
+
+
+# --- scanning ---------------------------------------------------------------
+
+def test_scan_groups_cross_directory_duplicates(tmp_path):
+    write(tmp_path, "a/one.txt")
+    write(tmp_path, "b/deep/two.txt")
+    write(tmp_path, "b/unique.txt", b"different")
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    duplicates = [paths for paths in groups.values() if len(paths) > 1]
+    assert len(duplicates) == 1
+    assert [path.name for path in duplicates[0]] == ["one.txt", "two.txt"]
+
+
+def test_scan_does_not_follow_directory_symlinks(tmp_path):
+    outside = tmp_path / "outside"
+    write(outside, "secret.txt")
+    root = tmp_path / "root"
+    write(root, "kept.txt")
+    try:
+        os.symlink(outside, root / "link", target_is_directory=True)
+        os.symlink(outside / "secret.txt", root / "file-link.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    groups, warnings = dedup.scan(root)
+    assert warnings == []
+    scanned = [path for paths in groups.values() for path in paths]
+    assert scanned == [root / "kept.txt"]
+
+
+def test_unreadable_file_warns_and_scan_continues(tmp_path, monkeypatch):
+    write(tmp_path, "good.txt")
+    write(tmp_path, "bad.txt")
+    real_hash = dedup.hash_file
+
+    def flaky(path):
+        if path.name == "bad.txt":
+            raise PermissionError(13, "Permission denied")
+        return real_hash(path)
+
+    monkeypatch.setattr(dedup, "hash_file", flaky)
+    groups, warnings = dedup.scan(tmp_path)
+    assert len(warnings) == 1
+    assert "bad.txt" in warnings[0]
+    scanned = [path.name for paths in groups.values() for path in paths]
+    assert scanned == ["good.txt"]
+
+
+# --- default policy ---------------------------------------------------------
+
+def test_default_preview_selects_only_same_directory_numbered_copy(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    write(tmp_path, "my_file_2.pdf")
+    write(tmp_path, "elsewhere/my_file (3).pdf")   # different directory
+    write(tmp_path, "other.pdf")                    # same dir, other name
+    result = run(tmp_path)
+    assert result.returncode == 0
+    assert "my_file.pdf [keep]" in result.stdout
+    assert "my_file (1).pdf [would remove]" in result.stdout
+    assert "my_file_2.pdf [would remove]" in result.stdout
+    assert "my_file (3).pdf [keep]" in result.stdout
+    assert "other.pdf [keep]" in result.stdout
+    assert "not eligible" in result.stdout
+    # Dry run deletes nothing.
+    assert len(existing(tmp_path)) == 5
+
+
+def test_default_trim_removes_numbered_copies_keeps_original(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    write(tmp_path, "sub/my_file (1).pdf")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file.pdf", "sub/my_file (1).pdf"]
+
+
+def test_default_different_extension_is_not_a_candidate(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).txt")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file (1).txt", "my_file.pdf"]
+
+
+def test_default_only_numbered_variants_keep_one(tmp_path):
+    write(tmp_path, "my_file (1).pdf")
+    write(tmp_path, "my_file (2).pdf")
+    write(tmp_path, "my_file_3.pdf")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file (1).pdf"]
+
+
+def test_default_lone_numbered_copy_without_original_is_kept(tmp_path):
+    write(tmp_path, "my_file (1).pdf")
+    write(tmp_path, "unrelated.pdf")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file (1).pdf", "unrelated.pdf"]
+
+
+def test_default_bak_file_is_not_a_candidate(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file.pdf.bak")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["my_file.pdf", "my_file.pdf.bak"]
+
+
+# --- --all policy -----------------------------------------------------------
+
+def test_all_alone_is_preview_only(tmp_path):
+    write(tmp_path, "a/my_file.pdf")
+    write(tmp_path, "b/my_file (1).pdf")
+    write(tmp_path, "c/backup.bak")
+    result = run(tmp_path, "--all")
+    assert result.returncode == 0
+    assert "my_file (1).pdf [would remove]" in result.stdout
+    assert "backup.bak [would remove]" in result.stdout
+    assert len(existing(tmp_path)) == 3
+
+
+def test_all_trim_removes_numbered_and_bak_across_directories(tmp_path):
+    write(tmp_path, "a/my_file.pdf")
+    write(tmp_path, "b/my_file (1).pdf")
+    write(tmp_path, "c/anything.bak")
+    write(tmp_path, "d/plain.pdf")
+    result = run(tmp_path, "--trim", "--all")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["a/my_file.pdf", "d/plain.pdf"]
+
+
+def test_all_group_of_only_numbered_and_bak_keeps_one(tmp_path):
+    write(tmp_path, "a/my_file (1).pdf")
+    write(tmp_path, "b/my_file_2.pdf")
+    write(tmp_path, "c/my_file.bak")
+    result = run(tmp_path, "--trim", "--all")
+    assert result.returncode == 0
+    assert existing(tmp_path) == ["a/my_file (1).pdf"]
+
+
+def test_all_never_removes_unnumbered_files(tmp_path):
+    write(tmp_path, "a/one.txt")
+    write(tmp_path, "b/two.txt")
+    write(tmp_path, "c/three.txt")
+    result = run(tmp_path, "--trim", "--all")
+    assert result.returncode == 0
+    assert len(existing(tmp_path)) == 3
+
+
+# --- safety -----------------------------------------------------------------
+
+def test_trim_revalidates_candidate_content(tmp_path, monkeypatch):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, warnings = dedup.scan(tmp_path)
+    assert warnings == []
+    candidate.write_bytes(b"changed after scan")
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.exists() and original.exists()
+    assert any("changed since the scan" in w for w in trim_warnings)
+
+
+def test_trim_skips_group_when_retained_copy_changed(tmp_path):
+    original = write(tmp_path, "my_file.pdf")
+    candidate = write(tmp_path, "my_file (1).pdf")
+    groups, _ = dedup.scan(tmp_path)
+    original.write_bytes(b"changed after scan")
+    removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
+    assert removed == 0
+    assert candidate.exists()
+    assert any("no retained copy" in w for w in trim_warnings)
+
+
+def test_select_candidates_never_covers_whole_group(tmp_path):
+    paths = [write(tmp_path, name) for name in
+             ("a (1).txt", "a (2).txt", "b.bak")]
+    for expanded in (False, True):
+        candidates = dedup.select_candidates(sorted(paths, key=str), expanded)
+        assert len(candidates) < len(paths)
+
+
+# --- CLI behaviour ----------------------------------------------------------
+
+def test_no_duplicates(tmp_path):
+    write(tmp_path, "one.txt", b"1")
+    write(tmp_path, "sub/two.txt", b"2")
+    result = run(tmp_path)
+    assert result.returncode == 0
+    assert "No duplicate files found" in result.stdout
+
+
+def test_redirected_output_has_no_ansi_colours(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    result = run(tmp_path)
+    assert "\033[" not in result.stdout
+
+
+def test_missing_root_is_an_error(tmp_path):
+    result = run(tmp_path / "does-not-exist")
+    assert result.returncode == 2
+    assert "not a directory" in result.stderr
+
+
+def test_help_documents_patterns_and_rules():
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--help"],
+        capture_output=True, text=True)
+    assert result.returncode == 0
+    assert "my_file (1).pdf" in result.stdout
+    assert "my_file_1.pdf" in result.stdout
+    assert "--trim" in result.stdout
+    assert ".bak" in result.stdout
