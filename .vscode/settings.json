@@ -1,0 +1,4 @@
+{
+    "cmake.sourceDirectory": "D:/GIT/tools/nyx",
+    "sarif-viewer.connectToGithubCodeScanning": "off"
+}
