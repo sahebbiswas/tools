@@ -29,10 +29,12 @@ import argparse
 import hashlib
 import os
 import re
+import shutil
 import sys
+import time
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, TextIO, Tuple
 
 CHUNK_SIZE = 1024 * 1024
 _COPY_MARKER = re.compile(r"^(?P<base>.+?)(?: \(\d+\)|_\d+)$")
@@ -95,7 +97,48 @@ def hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
+class _Progress:
+    """Single-line live progress indicator written to a TTY stream."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+        self._last_len = 0
+        self._last_update = 0.0
+
+    def update(self, scanned: int, duplicates: int, path: Path,
+               force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_update < 0.05:
+            return
+        self._last_update = now
+        width = shutil.get_terminal_size((80, 20)).columns
+        max_len = max(width - 1, 20)
+        prefix = "Scanning: {} file(s), {} dup(s) | ".format(
+            scanned, duplicates)
+        name = _display(path)
+        available = max_len - len(prefix)
+        if available <= 3:
+            line = prefix[:max_len]
+        elif len(name) > available:
+            line = prefix + "..." + name[-(available - 3):]
+        else:
+            line = prefix + name
+        pad = max(self._last_len - len(line), 0)
+        self._stream.write("\r{}{}".format(line, " " * pad))
+        self._stream.flush()
+        self._last_len = len(line)
+
+    def clear(self) -> None:
+        if self._last_len:
+            self._stream.write("\r{}\r".format(" " * self._last_len))
+            self._stream.flush()
+            self._last_len = 0
+
+
+def scan(
+    root: Path,
+    progress: Optional[Callable[[int, int, Path], None]] = None,
+) -> Tuple[Dict[str, List[Path]], List[str]]:
     """Hash every regular file under *root*.
 
     Returns ``(groups, warnings)`` where *groups* maps a digest to the sorted
@@ -104,9 +147,14 @@ def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
     the requested tree.
     Unreadable files produce a warning and are left out of the mapping rather
     than being silently treated as unique.
+    If *progress* is given, it is called with
+    ``(files_scanned, duplicate_files_found, current_path)`` as each file is
+    processed.
     """
     groups: Dict[str, List[Path]] = {}
     warnings: List[str] = []
+    scanned = 0
+    duplicate_files = 0
 
     def on_walk_error(error: OSError) -> None:
         warnings.append("warning: cannot scan {}: {}".format(
@@ -123,13 +171,21 @@ def scan(root: Path) -> Tuple[Dict[str, List[Path]], List[str]]:
             path = Path(dirpath, name)
             if path.is_symlink() or not path.is_file():
                 continue
+            scanned += 1
+            if progress is not None:
+                progress(scanned, duplicate_files, path)
             try:
                 digest = hash_file(path)
             except OSError as error:
                 warnings.append("warning: cannot read {}: {}".format(
                     _display(path), error.strerror or error))
                 continue
-            groups.setdefault(digest, []).append(path)
+            bucket = groups.setdefault(digest, [])
+            bucket.append(path)
+            if len(bucket) == 2:
+                duplicate_files += 2
+            elif len(bucket) > 2:
+                duplicate_files += 1
 
     for paths in groups.values():
         paths.sort(key=str)
@@ -537,7 +593,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               file=sys.stderr)
         return 2
 
-    groups, warnings = scan(root)
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    try:
+        groups, warnings = scan(
+            root, progress=progress.update if progress else None)
+    finally:
+        if progress is not None:
+            progress.clear()
     for warning in warnings:
         print(warning, file=sys.stderr)
 

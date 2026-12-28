@@ -27,7 +27,7 @@ def run(root, *args):
 
 def existing(root):
     return sorted(
-        str(path.relative_to(root))
+        path.relative_to(root).as_posix()
         for path in root.rglob("*") if path.is_file())
 
 
@@ -105,6 +105,39 @@ def test_unreadable_file_warns_and_scan_continues(tmp_path, monkeypatch):
     assert "bad.txt" in warnings[0]
     scanned = [path.name for paths in groups.values() for path in paths]
     assert scanned == ["good.txt"]
+
+
+def test_scan_reports_progress_counts(tmp_path):
+    write(tmp_path, "a.txt", b"dup")
+    write(tmp_path, "b.txt", b"dup")
+    write(tmp_path, "c.txt", b"unique")
+    write(tmp_path, "d.txt", b"dup")
+    events = []
+    dedup.scan(tmp_path, progress=lambda s, d, p: events.append((s, d, p.name)))
+    assert events == [
+        (1, 0, "a.txt"),
+        (2, 0, "b.txt"),
+        (3, 2, "c.txt"),
+        (4, 2, "d.txt"),
+    ]
+
+
+def test_progress_line_updates_truncates_and_clears(monkeypatch):
+    import io
+    stream = io.StringIO()
+    monkeypatch.setattr(
+        dedup.shutil, "get_terminal_size",
+        lambda fallback: os.terminal_size((50, 20)))
+    progress = dedup._Progress(stream)
+    long_path = Path("very/long/directory/structure/that/exceeds/width/file.txt")
+    progress.update(1, 0, long_path, force=True)
+    output = stream.getvalue()
+    assert output.startswith("\rScanning: 1 file(s), 0 dup(s) | ...")
+    assert len(output) - 1 <= 49
+    progress.update(2, 1, Path("a\nb.txt"), force=True)
+    assert "a\\nb.txt" in stream.getvalue()
+    progress.clear()
+    assert stream.getvalue().endswith("\r")
 
 
 # --- default policy ---------------------------------------------------------
@@ -332,6 +365,16 @@ def test_symlink_root_is_rejected(tmp_path):
     assert candidate.exists()
 
 
+def test_display_escapes_control_characters():
+    assert dedup._display("evil\x1b[31m.txt") == "evil\\x1b[31m.txt"
+    assert dedup._display("line\nbreak.txt") == "line\\nbreak.txt"
+    assert dedup._display("tab\there.txt") == "tab\\there.txt"
+    assert dedup._display("cr\rhere.txt") == "cr\\rhere.txt"
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows forbids control characters in filenames")
 def test_control_characters_in_filenames_are_escaped(tmp_path):
     write(tmp_path, "evil\x1b[31m.txt")
     write(tmp_path, "evil\x1b[31m (1).txt")
@@ -352,7 +395,8 @@ def test_trim_changed_candidate_restored_without_hard_links(
     candidate = write(tmp_path, "my_file (1).pdf")
     groups, _ = dedup.scan(tmp_path)
     candidate.write_bytes(b"changed after scan")
-    candidate.chmod(0o640)
+    if os.name != "nt":
+        candidate.chmod(0o640)
 
     def no_hard_links(*args, **kwargs):
         raise PermissionError(1, "hard links unsupported")
@@ -361,7 +405,8 @@ def test_trim_changed_candidate_restored_without_hard_links(
     removed, trim_warnings = dedup.trim_groups(groups, expanded=False)
     assert removed == 0
     assert candidate.read_bytes() == b"changed after scan"
-    assert candidate.stat().st_mode & 0o777 == 0o640
+    if os.name != "nt":
+        assert candidate.stat().st_mode & 0o777 == 0o640
     assert not list(tmp_path.glob(".dedup-quarantine-*"))
     assert any("changed since the scan; not removed" in w
                for w in trim_warnings)
@@ -493,6 +538,9 @@ def test_trim_quarantine_unlink_failure_reports_quarantine_path(
                for w in trim_warnings)
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows uses atomic os.rename instead of _restore_by_copy")
 def test_trim_restore_placeholder_swap_never_overwrites(
         tmp_path, monkeypatch):
     write(tmp_path, "my_file.pdf")
