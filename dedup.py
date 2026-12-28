@@ -230,6 +230,7 @@ def scan(
     root: Path,
     progress: Optional[Callable[[int, int, Path], None]] = None,
     cache: Optional[Dict[str, Dict[str, object]]] = None,
+    stats: Optional[Dict[str, int]] = None,
 ) -> Tuple[Dict[str, List[Path]], List[str]]:
     """Find byte-for-byte duplicate regular files under *root*.
 
@@ -301,6 +302,8 @@ def scan(
 
     hashed = 0
     duplicate_files = 0
+    cache_hits = 0
+    prefix_cache_hits = 0
     for size, paths in sorted(by_size.items()):
         if len(paths) < 2:
             continue
@@ -315,6 +318,7 @@ def scan(
                                  if entry is not None else None)
                 if isinstance(cached_prefix, str):
                     prefix = cached_prefix
+                    prefix_cache_hits += 1
                 else:
                     try:
                         prefix = _hash_prefix(path)
@@ -342,6 +346,7 @@ def scan(
                                  if entry is not None else None)
                 if isinstance(cached_digest, str):
                     digest = cached_digest
+                    cache_hits += 1
                 else:
                     try:
                         digest = hash_file(path)
@@ -361,6 +366,9 @@ def scan(
     if cache is not None:
         cache.clear()
         cache.update(new_cache)
+    if stats is not None:
+        stats["cache_hits"] = cache_hits
+        stats["prefix_cache_hits"] = prefix_cache_hits
 
     for paths in groups.values():
         paths.sort(key=str)
@@ -745,7 +753,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  py .\\dedup.py .\\target --trim       "
             "remove default candidates\n"
             "  py .\\dedup.py .\\target --trim --all "
-            "remove expanded candidates"),
+            "remove expanded candidates\n"
+            "  py .\\dedup.py .\\target --rescan     "
+            "ignore cache and rescan all files"),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("root", metavar="ROOT",
                         help="directory tree to scan recursively")
@@ -757,6 +767,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--trim", action="store_true",
         help="actually delete the selected candidates "
              "(default: dry-run preview)")
+    parser.add_argument(
+        "--rescan", action="store_true",
+        help="remove the cache file and force a full rescan")
     return parser
 
 
@@ -774,13 +787,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     cache_path = root / CACHE_FILENAME
-    cache, cache_warnings = _load_cache(cache_path)
+    cache_warnings: List[str] = []
+    if args.rescan:
+        cache: Dict[str, Dict[str, object]] = {}
+        if cache_path.is_symlink():
+            cache_warnings.append(
+                "warning: refusing to remove symlinked cache {}".format(
+                    _display(cache_path)))
+        else:
+            try:
+                cache_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                cache_warnings.append(
+                    "warning: cannot remove cache {}: {}".format(
+                        _display(cache_path), error.strerror or error))
+    else:
+        cache, cache_warnings = _load_cache(cache_path)
+
+    stats: Dict[str, int] = {}
     progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
     try:
         groups, warnings = scan(
             root,
             progress=progress.update if progress else None,
-            cache=cache)
+            cache=cache,
+            stats=stats)
     finally:
         if progress is not None:
             progress.clear()
@@ -795,6 +828,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report, _ = render_report(root, groups, args.expanded, args.trim,
                               use_colour)
     print(report)
+    cache_hits = stats.get("cache_hits", 0)
+    prefix_hits = stats.get("prefix_cache_hits", 0)
+    if cache_hits or prefix_hits:
+        parts = []
+        if cache_hits:
+            parts.append("{} full hash(es)".format(cache_hits))
+        if prefix_hits:
+            parts.append("{} prefix hash(es)".format(prefix_hits))
+        print("Cache: reused {}.".format(", ".join(parts)))
 
     exit_code = 1 if warnings else 0
     if args.trim:

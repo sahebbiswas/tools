@@ -262,6 +262,38 @@ def test_invalid_cache_warns_and_rescans(tmp_path):
     assert "my_file (1).pdf [would remove]" in result.stdout
 
 
+def test_cache_summary_reports_reused_hashes(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    first = run(tmp_path)
+    assert first.returncode == 0
+    assert "Cache: reused" not in first.stdout
+
+    second = run(tmp_path)
+    assert second.returncode == 0
+    assert "Cache: reused 2 full hash(es)." in second.stdout
+
+
+def test_rescan_removes_cache_and_rehashes(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    first = run(tmp_path)
+    assert first.returncode == 0
+    cache_path = tmp_path / dedup.CACHE_FILENAME
+    assert cache_path.is_file()
+
+    # Replace with a corrupt cache to prove --rescan removes it without
+    # attempting to load it.
+    cache_path.write_text("{stale", encoding="utf-8")
+    rescanned = run(tmp_path, "--rescan")
+    assert rescanned.returncode == 0
+    assert rescanned.stderr == ""
+    assert "Cache: reused" not in rescanned.stdout
+    data = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert data["version"] == dedup.CACHE_VERSION
+    assert "my_file.pdf" in data["files"]
+
+
 def test_progress_line_updates_truncates_and_clears(monkeypatch):
     stream = io.StringIO()
     monkeypatch.setattr(

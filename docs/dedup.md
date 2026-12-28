@@ -28,6 +28,9 @@ invalidated and re-hashed on the next scan; deleted files are pruned from the
 cache, and files removed with `--trim` are dropped from the cache immediately.
 The cache file itself is excluded from duplicate scanning, and `--trim` still
 re-hashes retained copies and candidates immediately before deleting anything.
+When cached hashes are reused, a summary line reports how many full and prefix
+hashes were used from the cache. Pass `--rescan` to remove the cache file and
+force a fresh full scan.
 
 ## Usage
 
@@ -43,6 +46,9 @@ py .\dedup.py .\target --trim
 
 # Execute the expanded cleanup policy
 py .\dedup.py .\target --trim --all
+
+# Ignore and remove the cache file to force a full rescan
+py .\dedup.py .\target --rescan
 ```
 
 Without `--trim` the script is a dry run and deletes nothing, including when
