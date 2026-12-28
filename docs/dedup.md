@@ -21,6 +21,14 @@ Unreadable files are reported as warnings and excluded from the results;
 the scan continues
 with the rest of the tree.
 
+Scan metadata and hashes are saved to `.dedup-cache.json` inside `ROOT` so
+repeat scans can reuse saved hashes for files whose size, modification time,
+and creation/change time are unchanged. If a file changes, its entry is
+invalidated and re-hashed on the next scan; deleted files are pruned from the
+cache, and files removed with `--trim` are dropped from the cache immediately.
+The cache file itself is excluded from duplicate scanning, and `--trim` still
+re-hashes retained copies and candidates immediately before deleting anything.
+
 ## Usage
 
 ```powershell

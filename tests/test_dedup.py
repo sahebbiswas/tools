@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import subprocess
 import sys
@@ -29,7 +30,8 @@ def run(root, *args):
 def existing(root):
     return sorted(
         path.relative_to(root).as_posix()
-        for path in root.rglob("*") if path.is_file())
+        for path in root.rglob("*")
+        if path.is_file() and path.name != dedup.CACHE_FILENAME)
 
 
 # --- name recognition -------------------------------------------------------
@@ -171,6 +173,93 @@ def test_scan_uses_prefix_hash_for_large_same_size_files(
     # diff_head files are eliminated by prefix hash without a full read.
     assert sorted(hashed) == ["same_head_a.bin", "same_head_b.bin"]
     assert all(len(paths) == 1 for paths in groups.values())
+
+
+# --- cache ------------------------------------------------------------------
+
+def test_cache_reuses_saved_hash_when_unchanged(tmp_path, monkeypatch):
+    write(tmp_path, "a.txt", b"same")
+    write(tmp_path, "b.txt", b"same")
+    cache = {}
+    groups, warnings = dedup.scan(tmp_path, cache=cache)
+    assert warnings == []
+    assert len(groups) == 1
+    assert "a.txt" in cache and "b.txt" in cache
+    assert "sha256" in cache["a.txt"]
+
+    def fail_hash(path):
+        raise AssertionError("hash_file should not be called for cached file")
+
+    monkeypatch.setattr(dedup, "hash_file", fail_hash)
+    groups2, warnings2 = dedup.scan(tmp_path, cache=cache)
+    assert warnings2 == []
+    assert len(groups2) == 1
+
+
+def test_cache_invalidates_when_file_changes(tmp_path, monkeypatch):
+    file_a = write(tmp_path, "a.txt", b"same")
+    write(tmp_path, "b.txt", b"same")
+    cache = {}
+    dedup.scan(tmp_path, cache=cache)
+
+    # Change content and bump mtime so the cached entry must be invalidated.
+    file_a.write_bytes(b"diff")
+    info = file_a.stat()
+    os.utime(file_a, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+
+    hashed = []
+    real_hash = dedup.hash_file
+
+    def tracking_hash(path):
+        hashed.append(path.name)
+        return real_hash(path)
+
+    monkeypatch.setattr(dedup, "hash_file", tracking_hash)
+    groups, warnings = dedup.scan(tmp_path, cache=cache)
+    assert warnings == []
+    assert hashed == ["a.txt"]
+    assert all(len(paths) == 1 for paths in groups.values())
+
+
+def test_cache_reuses_prefix_hash_for_large_files(tmp_path, monkeypatch):
+    size = dedup.PARTIAL_HASH_SIZE + 1024
+    write(tmp_path, "a.bin", b"A" * size)
+    write(tmp_path, "b.bin", b"B" * size)
+    cache = {}
+    dedup.scan(tmp_path, cache=cache)
+    assert "prefix_sha256" in cache["a.bin"]
+    assert "prefix_sha256" in cache["b.bin"]
+
+    def fail_prefix(path):
+        raise AssertionError("_hash_prefix should not be called on cache hit")
+
+    monkeypatch.setattr(dedup, "_hash_prefix", fail_prefix)
+    groups, warnings = dedup.scan(tmp_path, cache=cache)
+    assert warnings == []
+    assert groups == {}
+
+
+def test_trim_removes_deleted_entries_from_cache(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    result = run(tmp_path, "--trim")
+    assert result.returncode == 0
+    cache_path = tmp_path / dedup.CACHE_FILENAME
+    assert cache_path.is_file()
+    data = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert data["version"] == dedup.CACHE_VERSION
+    assert "my_file.pdf" in data["files"]
+    assert "my_file (1).pdf" not in data["files"]
+
+
+def test_invalid_cache_warns_and_rescans(tmp_path):
+    write(tmp_path, "my_file.pdf")
+    write(tmp_path, "my_file (1).pdf")
+    (tmp_path / dedup.CACHE_FILENAME).write_text("{not json", encoding="utf-8")
+    result = run(tmp_path)
+    assert result.returncode == 1
+    assert "ignoring invalid cache" in result.stderr
+    assert "my_file (1).pdf [would remove]" in result.stdout
 
 
 def test_progress_line_updates_truncates_and_clears(monkeypatch):
