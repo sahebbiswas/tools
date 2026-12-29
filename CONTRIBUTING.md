@@ -21,7 +21,7 @@ A little duplication can be preferable to a shared abstraction that makes a simp
 
 ## Python practices
 
-- **Compatibility:** Support Python 3.9 and newer. The CI workflow currently tests Python 3.9 and 3.13.
+- **Compatibility:** Support Python 3.9 and newer. The CI workflow currently tests Python 3.9, 3.13, and 3.15.
 - **Standard library first:** Prefer built-in modules. Add a runtime dependency only when it provides a clear benefit that would be unreasonable to implement simply with the standard library. Document installation and usage when a dependency is needed.
 - **Readability:** Follow PEP 8 and the surrounding file's style. Use descriptive names, focused functions, straightforward control flow, and comments to explain non-obvious reasoning rather than restating code.
 - **Types:** Add type annotations where they clarify function inputs, return values, or non-obvious data structures. Do not add elaborate typing machinery just to annotate every local variable.
@@ -60,7 +60,7 @@ python -m pip install pytest hypothesis
 python -m pytest -q
 ```
 
-The GitHub Actions workflow runs the test suite on Python 3.9 and 3.13. Run the full suite before submitting a change, and investigate failures rather than assuming they are unrelated.
+The GitHub Actions workflow runs the test suite on Python 3.9, 3.13, and 3.15. Run the full suite before submitting a change, and investigate failures rather than assuming they are unrelated.
 
 ## Documentation
 
