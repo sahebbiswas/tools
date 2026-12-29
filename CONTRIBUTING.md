@@ -77,7 +77,7 @@ Keep the README useful as the entry point: a short introduction, a list of avail
 
 Keep each pull request focused on one feature, fix, or documentation change. Before opening it:
 
-- Review the diff and remove unrelated edits, temporary files, generated output, and local configuration.
+- Review the diff and remove unrelated edits (see [Scope and review](#scope-and-review) for what counts as unrelated), temporary files, generated output, and local configuration.
 - Run the relevant tests; preferably run the full `python -m pytest -q` suite.
 - Update the README and any detailed documentation affected by the change.
 - Explain what changed, why it was needed, and how it was tested.
@@ -89,3 +89,5 @@ A documentation-only change does not need artificial unit tests. A code change s
 ## Scope and review
 
 A contribution does not need to solve every adjacent problem. Keep scope aligned with the requested behavior, preserve existing behavior unless a change is intentional, and explain any compatibility or usability impact. When in doubt, choose the clearest small implementation and document the trade-off.
+
+That said, "unrelated" is narrow. A finding that shares the change's logic flow — the same script, helper, or validation path, including sibling shapes a review uncovers in its neighbourhood — should be fixed in the same pull request, with regression tests, rather than deferred. Defer only what is genuinely separate, such as a finding in a completely different source location whose fix would be reviewed on its own. When several deferred findings are siblings assumed to originate from the same logic flow, batch them into one issue with a section per finding instead of filing one issue per shape; check open issues first and add to an existing issue when it already covers the family.
